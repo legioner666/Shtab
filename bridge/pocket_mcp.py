@@ -127,6 +127,8 @@ class Agent:
     def __init__(self, name, d):
         self.name = name
         self.author = d.get("author") or default_author(name)
+        self.approval = bool(d.get("approval"))
+        self.identity = d["token"]
         self.shtab = bool(d.get("shtab"))
         self.write = _paths(d.get("write", []))
         self.read = _paths(d.get("read", []))
@@ -561,6 +563,59 @@ def tools_for(ag):
 
 
 # ---------------- MCP / JSON-RPC ----------------
+# Memory only: never persist pending payloads or replay them after restart.
+_pending = {}
+_pending_lock = threading.Lock()
+
+
+def needs_approval(name, args):
+    return name in ("move", "trash", "shtab_new_task") or (
+        name in ("write_file", "write_file_base64") and args.get("mode") == "overwrite")
+
+
+def enqueue(ag, name, args):
+    if name == "move":
+        writable(ag, args["src"])
+        writable(ag, args["dst"])
+    elif name != "shtab_new_task":
+        writable(ag, args["path"])
+    with _pending_lock:
+        if len(_pending) >= 20 or len(json.dumps(args, ensure_ascii=False).encode()) > 500_000:
+            raise ValueError("approval queue or request too large")
+        key = secrets.token_hex(12)
+        _pending[key] = (ag, name, args)
+    return f"чекає підтвердження, id={key}"
+
+
+def decide(key, approve, agents):
+    with _pending_lock:
+        if key not in _pending:
+            raise LookupError("Запит уже оброблено або міст перезапущено")
+        original, name, args = _pending.pop(key)
+    if not approve:
+        log(original.name, "reject", {"id": key}, True)
+        return {"approved": False}
+    try:
+        data = agents.get(original.name)
+        if not data or not data["enabled"] or data["token"] != original.identity:
+            raise ValueError("Доступ відкликано")
+        agent = Agent(original.name, data)
+        if data.get("expires"):
+            from datetime import datetime
+            if datetime.fromisoformat(data["expires"]).timestamp() <= time.time():
+                raise ValueError("Доступ прострочено")
+        if (not agent.approval or name not in tools_for(agent)
+                or agent.write != original.write or agent.default != original.default
+                or agent.author != original.author):
+            raise ValueError("Права змінилися, потрібен новий запит")
+        tools_for(agent)[name][0](agent, **args)
+    except Exception:
+        log(original.name, name, {"approval": key}, False, "approval failed")
+        raise ValueError("Не вдалося виконати запит. Перевір права та стан дії") from None
+    log(original.name, name, {"approval": key}, True)
+    return {"approved": True}
+
+
 def handle_rpc(ag, msg):
     mid, method, params = msg.get("id"), msg.get("method", ""), msg.get("params") or {}
     if mid is None:
@@ -585,7 +640,10 @@ def handle_rpc(ag, msg):
         if name not in tools:
             return err(-32602, f"unknown tool {name}")
         try:
-            text, ok = tools[name][0](ag, **args), True
+            if ag.approval and needs_approval(name, args):
+                text, ok = enqueue(ag, name, args), True
+            else:
+                text, ok = tools[name][0](ag, **args), True
         except TypeError as e:
             text, ok = f"Error: bad arguments ({e})", False
         except Exception as e:
@@ -672,11 +730,14 @@ def _ensure_dirs(dirs):
 
 def agent_json(conf, n, a):
     pub = public_url(conf)
-    return {"name": n, "author": a["author"], "enabled": a["enabled"], "shtab": a["shtab"],
+    return {"name": n, "author": a["author"], "enabled": a["enabled"], "approval": bool(a.get("approval")), "shtab": a["shtab"],
             "read": a["read"], "write": a["write"], "url": f"{pub}/{a['token']}/mcp" if pub else ""}
 
 
 def admin(method, path, body):
+    decision = re.fullmatch(r"/admin/approvals/([a-f0-9]{24})/(approve|reject)", path)
+    if method == "POST" and decision:
+        return decide(decision[1], decision[2] == "approve", load_conf()["agents"])
     with _conf_lock:
         conf = load_conf()
         agents = conf["agents"]
@@ -697,6 +758,11 @@ def admin(method, path, body):
             return {"public_url": public_url(conf)}
         if method == "GET" and parts == ["agents"]:
             return {"agents": [agent_json(conf, n, a) for n, a in agents.items()], "public_url": public_url(conf)}
+        if method == "GET" and parts == ["approvals"]:
+            with _pending_lock:
+                return {"pending": [{"id": key, "agent": ag.name, "tool": name,
+                                     "root": str(ag.default), "arguments": args}
+                                    for key, (ag, name, args) in _pending.items()]}
         if method == "GET" and parts == ["log"]:
             try:
                 lines = LOG.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -712,7 +778,7 @@ def admin(method, path, body):
                 raise ValueError(f"«{name}» вже є")
             agents[name] = {"token": secrets.token_urlsafe(24), "read": _clean_dirs(b.get("read", [AI_DIR])),
                             "write": _clean_dirs(b.get("write", [])), "shtab": bool(b.get("shtab", False)),
-                            "enabled": True, "author": str(b.get("author") or default_author(name)).strip()[:40]}
+                            "enabled": True, "approval": bool(b.get("approval")), "author": str(b.get("author") or default_author(name)).strip()[:40]}
             _ensure_dirs(agents[name]["read"] + agents[name]["write"])
             save_conf(conf)
             return agent_json(conf, name, agents[name])
@@ -727,7 +793,7 @@ def admin(method, path, body):
                     if k in b:
                         a[k] = _clean_dirs(b[k])
                         _ensure_dirs(a[k])
-                for k in ("shtab", "enabled"):
+                for k in ("shtab", "enabled", "approval"):
                     if k in b:
                         a[k] = bool(b[k])
                 if str(b.get("author", "")).strip():

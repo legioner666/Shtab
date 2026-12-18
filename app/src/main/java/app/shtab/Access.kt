@@ -63,6 +63,7 @@ fun AccessScreen(bridge: Bridge, snack: SnackbarHostState) {
     var adding by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<AiAgent?>(null) }
     var confirm by remember { mutableStateOf<Confirm?>(null) }
+    var approvals by remember { mutableStateOf(false) }
     var showLog by remember { mutableStateOf(false) }
     var editUrl by remember { mutableStateOf(false) }
 
@@ -107,6 +108,9 @@ fun AccessScreen(bridge: Bridge, snack: SnackbarHostState) {
                                     fontSize = 12.sp, color = Warn, modifier = Modifier.padding(top = 4.dp),
                                 )
                                 Row {
+                                    TextButton(onClick = { approvals = true }) { Text("Підтвердження") }
+                                }
+                                Row {
                                     TextButton(onClick = { showLog = true }) { Text("Журнал дій") }
                                     TextButton(onClick = { editUrl = true }) { Text("Постійна адреса") }
                                 }
@@ -125,6 +129,11 @@ fun AccessScreen(bridge: Bridge, snack: SnackbarHostState) {
                         onCopy = {
                             clip.setText(AnnotatedString(a.url))
                             scope.launch { snack.showSnackbar("Посилання скопійовано. Вставляй лише в конектор ${a.author}.") }
+                        },
+                        onApproval = { on ->
+                            act("Режим підтвердження змінено") {
+                                bridge.update(a.name, org.json.JSONObject().put("approval", on))
+                            }
                         },
                         onEdit = { editing = a },
                         onNewToken = {
@@ -183,6 +192,7 @@ fun AccessScreen(bridge: Bridge, snack: SnackbarHostState) {
             dismissButton = { TextButton(onClick = { confirm = null }) { Text("Скасувати") } },
         )
     }
+    if (approvals) ApprovalDialog(bridge) { approvals = false }
     if (showLog) LogDialog(bridge) { showLog = false }
     if (editUrl) PublicUrlDialog(status?.takeIf { it.fixedUrl }?.publicUrl ?: "", onDismiss = { editUrl = false }) { url ->
         editUrl = false
@@ -196,6 +206,7 @@ private fun AgentCard(
     onEnabled: (Boolean) -> Unit,
     onShtab: (Boolean) -> Unit,
     onCopy: () -> Unit,
+    onApproval: (Boolean) -> Unit,
     onEdit: () -> Unit,
     onNewToken: () -> Unit,
     onDelete: () -> Unit,
@@ -227,6 +238,11 @@ private fun AgentCard(
             ) {
                 Text("Задачі й «Розмова» Штабу", fontSize = 13.sp, modifier = Modifier.weight(1f))
                 Switch(a.shtab, onShtab, colors = SwitchDefaults.colors(checkedTrackColor = Gold, checkedThumbColor = Ink))
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Підтверджувати перезапис, переміщення, кошик і нові задачі",
+                    fontSize = 13.sp, modifier = Modifier.weight(1f))
+                Switch(a.approval, onApproval)
             }
             Row(Modifier.horizontalScroll(rememberScrollState())) {
                 TextButton(onClick = onCopy, enabled = a.url.isNotBlank()) { Text("Копіювати посилання") }
@@ -327,6 +343,53 @@ private fun FoldersDialog(a: AiAgent, onDismiss: () -> Unit, onSave: (List<Strin
             ) { Text("Зберегти") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Скасувати") } },
+    )
+}
+
+@Composable
+private fun ApprovalDialog(bridge: Bridge, close: () -> Unit) {
+    var rows by remember { mutableStateOf<List<org.json.JSONObject>>(emptyList()) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    fun reload(id: String? = null, yes: Boolean = false) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            error = null
+            try {
+                if (id != null) bridge.decide(id, yes)
+                rows = bridge.approvals()
+            } catch (e: Exception) {
+                rows = emptyList()
+                error = e.message ?: "Не вдалося отримати відповідь"
+            } finally { busy = false }
+        }
+    }
+    LaunchedEffect(Unit) { reload() }
+    AlertDialog(
+        onDismissRequest = close, title = { Text("Підтвердження") },
+        text = {
+            Column {
+                if (busy) LinearProgressIndicator()
+                error?.let { Text(it, color = Warn) }
+                if (!busy && error == null && rows.isEmpty()) Text("Запитів немає")
+                LazyColumn(Modifier.heightIn(max = 440.dp)) {
+                    items(rows, key = { it.getString("id") }) { row ->
+                        val id = row.getString("id")
+                        Text(row.getString("agent") + " · " + row.getString("tool"), color = Gold)
+                        Text(row.getString("root"), fontSize = 12.sp)
+                        Text(row.getJSONObject("arguments").toString(2), fontSize = 13.sp)
+                        Row {
+                            TextButton({ reload(id, false) }, enabled = !busy) { Text("Відхилити") }
+                            Button({ reload(id, true) }, enabled = !busy) { Text("Схвалити") }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(close) { Text("Закрити") } },
+        dismissButton = { TextButton({ reload() }, enabled = !busy) { Text("Оновити") } },
     )
 }
 

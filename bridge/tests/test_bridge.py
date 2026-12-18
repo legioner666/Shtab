@@ -176,5 +176,34 @@ class BridgeTest(unittest.TestCase):
         self.assertFalse(any("secret_TEST" in l for l in r["lines"]))
 
 
+    def test_owner_approval(self):
+        ai = self.home / "AI"
+        src, dst = ai / "before", ai / "after"
+        src.write_text("before")
+        path = "/agents/claude"
+        self.admin(path, {"approval": True})
+        self.addCleanup(self.admin, path, {"approval": False, "enabled": True})
+        def queue(name, args):
+            reply, err = self.tool("CL", name, args)
+            self.assertFalse(err, reply)
+            key = self.admin("/approvals")[1]["pending"][0]["id"]
+            self.assertIn(key, reply)
+            return "/approvals/" + key
+        request = queue("write_file", {"path": str(src), "content": "after", "mode": "overwrite"})
+        self.assertEqual(src.read_text(), "before")
+        self.assertEqual(self.admin(request + "/approve", {}, "bad")[0], 403)
+        self.assertEqual(self.admin(request + "/approve", {})[0], 200)
+        self.assertEqual(src.read_text(), "after")
+        self.assertEqual(self.admin(request + "/approve", {})[0], 404)
+        request = queue("move", {"src": str(src), "dst": str(dst)})
+        self.assertEqual(self.admin(request + "/reject", {})[0], 200)
+        self.assertFalse(dst.exists())
+        request = queue("trash", {"path": str(src)})
+        self.admin(path, {"enabled": False})
+        self.assertEqual(self.admin(request + "/approve", {})[0], 400)
+        self.assertTrue(src.exists())
+        self.assertEqual(self.admin("/approvals")[1]["pending"], [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -16,6 +16,7 @@ data class AiAgent(
     val author: String,
     val enabled: Boolean,
     val shtab: Boolean,
+    val approval: Boolean,
     val read: List<String>,
     val write: List<String>,
     val url: String,
@@ -75,6 +76,7 @@ class Bridge(context: Context) {
 
     private fun agent(o: JSONObject) = AiAgent(
         name = o.optString("name"), author = o.optString("author"),
+        approval = o.optBoolean("approval"),
         enabled = o.optBoolean("enabled", true), shtab = o.optBoolean("shtab", false),
         read = list(o.optJSONArray("read")), write = list(o.optJSONArray("write")), url = o.optString("url"),
     )
@@ -108,6 +110,16 @@ class Bridge(context: Context) {
     suspend fun setEnabled(name: String, on: Boolean) = update(name, JSONObject().put("enabled", on))
 
     suspend fun setShtab(name: String, on: Boolean) = update(name, JSONObject().put("shtab", on))
+
+    suspend fun approvals(): List<JSONObject> {
+        val arr = call("/admin/approvals").getJSONArray("pending")
+        return (0 until arr.length()).map { arr.getJSONObject(it) }
+    }
+
+    suspend fun decide(id: String, yes: Boolean) {
+        val action = if (yes) "approve" else "reject"
+        call("/admin/approvals/${enc(id)}/$action", "POST", JSONObject())
+    }
 
     suspend fun setFolders(name: String, read: List<String>, write: List<String>) =
         update(name, JSONObject().put("read", JSONArray(read)).put("write", JSONArray(write)))
