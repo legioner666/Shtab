@@ -165,17 +165,6 @@ class BridgeTest(unittest.TestCase):
     def test_07_claude_without_shtab(self):
         self.assertNotIn("shtab_chat", self.tools("CL"))
 
-    def test_08_bad_admin_input(self):
-        self.assertEqual(self.admin("/agents", {"name": "Bad Name"})[0], 400)
-        self.assertEqual(self.admin("/agents", {"name": "x", "read": ["/"]})[0], 400)
-        self.assertEqual(self.admin("/public_url", {"url": "http://insecure"})[0], 400)
-
-    def test_09_log_written(self):
-        st, r = self.admin("/log")
-        self.assertTrue(any("**claude**" in l for l in r["lines"]))
-        self.assertFalse(any("secret_TEST" in l for l in r["lines"]))
-
-
     def test_binary(self):
         import base64
         ai = self.home / "AI" / "sample.apk"
@@ -195,6 +184,17 @@ class BridgeTest(unittest.TestCase):
         self.assertTrue(self.tool("CL", write, {"path": "core.py", "content": "AA=="})[1])
         self.assertTrue(self.tool("CL", read, {"path": str(self.home / ".secrets/notion")})[1])
         self.assertNotIn(payload[:80], str(self.admin("/log")))
+
+    def test_08_bad_admin_input(self):
+        self.assertEqual(self.admin("/agents", {"name": "Bad Name"})[0], 400)
+        self.assertEqual(self.admin("/agents", {"name": "x", "read": ["/"]})[0], 400)
+        self.assertEqual(self.admin("/public_url", {"url": "http://insecure"})[0], 400)
+
+    def test_09_log_written(self):
+        st, r = self.admin("/log")
+        self.assertTrue(any("**claude**" in l for l in r["lines"]))
+        self.assertFalse(any("secret_TEST" in l for l in r["lines"]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
