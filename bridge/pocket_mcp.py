@@ -237,7 +237,7 @@ def t_search_files(ag, query, path="."):
     matches = []
     for candidate in files:
         try:
-            if candidate.is_symlink() or any(x.startswith(".") or _denied(x)
+            if candidate.is_symlink() or any(x.name.startswith(".") or _denied(x)
                                             for x in candidate.parents if x != base and base in x.parents):
                 continue
             p = readable(ag, str(candidate))
