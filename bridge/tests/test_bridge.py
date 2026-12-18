@@ -176,5 +176,17 @@ class BridgeTest(unittest.TestCase):
         self.assertFalse(any("secret_TEST" in l for l in r["lines"]))
 
 
+    def test_owner_reply(self):
+        data = {"code": "AGI-TASK-3", "reply": "first", "status": "В роботі"}
+        self.assertEqual(self.admin("/task", data, "bad")[0], 403)
+        self.assertEqual(self.http(self.mp, "/admin/task", data)[0], 404)
+        self.assertEqual(self.admin("/task", data)[0], 200)
+        self.assertEqual(self.admin("/task", {"code": "3", "reply": "second"})[0], 200)
+        task = self.http(self.np, "/_dump", {}, {"Authorization": "Bearer " + (self.home / ".secrets" / "notion").read_text()})[1]["tasks"][2]["properties"]
+        self.assertEqual(task["Статус"]["status"]["name"], "В роботі")
+        result = task["Результат"]["rich_text"][0]["plain_text"]
+        self.assertLess(result.index("first"), result.index("second"))
+        self.assertEqual(self.admin("/task", dict(data, status="invalid"))[0], 400)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

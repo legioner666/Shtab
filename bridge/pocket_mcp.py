@@ -482,6 +482,37 @@ def t_shtab_update_task(ag, task_id, status, result=""):
     return f"task {row['id']} → {status}"
 
 
+_owner_task_lock = threading.Lock()
+
+
+def owner_task(body):
+    code = str(body.get("code", ""))
+    status = body.get("status", "")
+    reply = body.get("reply", "").strip()
+    if not re.fullmatch(r"(?:AGI-TASK-)?[0-9]+", code):
+        raise ValueError("Немає номера задачі")
+    if status and status not in AI_STATUSES + ["Нове"]:
+        raise ValueError("Невідомий статус")
+    if not status and not reply:
+        raise ValueError("Немає змін")
+    with _owner_task_lock:
+        pg = _find_task(code)
+        if body.get("page") and pg["id"].replace("-", "") != body["page"].replace("-", ""):
+            raise ValueError("Номер задачі не відповідає сторінці")
+        props = {}
+        if status:
+            props["Статус"] = {"status": {"name": status}}
+        if reply:
+            prop = pg["properties"].get("Результат", {})
+            old = _plain(prop)
+            text = (old + "\n\n" if old else "") + time.strftime("%Y-%m-%d (Власник): ") + reply
+            if len(prop.get("rich_text", [])) >= 25 or len(text) > 40000:
+                raise ValueError("Довгий результат, допиши в Notion")
+            props["Результат"] = {"rich_text": _rt(text)}
+        notion("PATCH", f"/pages/{pg['id']}", {"properties": props})
+        return {"saved": True}
+
+
 def t_shtab_chat(ag, limit=20):
     _need_shtab(ag)
     limit = max(1, min(int(limit), 60))
@@ -751,6 +782,15 @@ class Admin(Base):
         if not secrets.compare_digest(given.encode(), admin_token().encode()):
             return self._send(403, {"error": "Невірний код. У Termux: python ~/pocket_mcp.py pair"})
         try:
+            if method == "POST" and self.path == "/admin/task":
+                data = self._body() or {}
+                try:
+                    result = owner_task(data)
+                except Exception:
+                    log("owner", "task", {}, False, "update failed")
+                    return self._send(400, {"error": "Перевір номер задачі, розмір відповіді та з’єднання з Notion"})
+                log("owner", "task", {"code": data["code"]}, True)
+                return self._send(200, result)
             body = self._body() if method == "POST" else None
             return self._send(200, admin(method, self.path, body))
         except LookupError as e:
