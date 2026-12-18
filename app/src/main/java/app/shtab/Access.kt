@@ -172,10 +172,10 @@ fun AccessScreen(bridge: Bridge, snack: SnackbarHostState) {
         }
     }
 
-    if (adding) AddAgentDialog(onDismiss = { adding = false }) { name, author, read, write, shtab ->
+    if (adding) AddAgentDialog(onDismiss = { adding = false }) { name, author, read, write, shtab, hours ->
         scope.launch {
             try {
-                val a = bridge.add(name, author, read, write, shtab)
+                val a = bridge.add(name, author, read, write, shtab, hours)
                 adding = false
                 if (a.url.isNotBlank()) clip.setText(AnnotatedString(a.url))
                 snack.showSnackbar(if (a.url.isNotBlank()) "${a.name} додано, посилання скопійовано" else "${a.name} додано. Запусти тунель, щоб отримати посилання")
@@ -234,6 +234,10 @@ private fun AgentCard(
                 }
                 Switch(a.enabled, onEnabled, colors = SwitchDefaults.colors(checkedTrackColor = Gold, checkedThumbColor = Ink))
             }
+            if (a.expires.isNotBlank()) Text("Доступ до ${a.expires}".let {
+                runCatching { "Доступ до " + java.time.OffsetDateTime.parse(a.expires).atZoneSameInstant(java.time.ZoneId.systemDefault())
+                    .format(java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm")) }.getOrDefault(it)
+            }, color = Warn, fontSize = 12.sp)
             if (!a.enabled) Text("Вимкнено: посилання зараз не працює.", fontSize = 12.sp, color = Warn)
             Text(
                 "Читає: " + (a.read.map(::shortDir).joinToString(", ").ifBlank { "нічого" }),
@@ -262,7 +266,8 @@ private fun AgentCard(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AddAgentDialog(onDismiss: () -> Unit, onAdd: (String, String, List<String>, List<String>, Boolean) -> Unit) {
+private fun AddAgentDialog(onDismiss: () -> Unit, onAdd: (String, String, List<String>, List<String>, Boolean, Int) -> Unit) {
+    var hours by remember { mutableStateOf(0) }
     var preset by remember { mutableStateOf(PRESETS[1]) }
     var name by remember { mutableStateOf(PRESETS[1].name) }
     var author by remember { mutableStateOf(PRESETS[1].author) }
@@ -310,6 +315,12 @@ private fun AddAgentDialog(onDismiss: () -> Unit, onAdd: (String, String, List<S
                     Text("Задачі й «Розмова» Штабу", modifier = Modifier.weight(1f))
                     Switch(shtab, { shtab = it }, colors = SwitchDefaults.colors(checkedTrackColor = Gold, checkedThumbColor = Ink))
                 }
+                Text("Термін доступу", color = Gold)
+                FlowRow {
+                    listOf(0 to "Назавжди", 1 to "1 год", 24 to "24 год", 168 to "7 днів").forEach { (h, label) ->
+                        FilterChip(hours == h, { hours = h }, { Text(label) }, Modifier.padding(end = 6.dp))
+                    }
+                }
                 Text(
                     "Усе, що ШІ прочитає, потрапляє на сервери його компанії. Почни з окремої папки — розширити можна будь-коли. " +
                         "Папки всередині Download/AI, яких ще немає, міст створить сам.",
@@ -320,7 +331,7 @@ private fun AddAgentDialog(onDismiss: () -> Unit, onAdd: (String, String, List<S
         confirmButton = {
             Button(
                 enabled = name.isNotBlank(),
-                onClick = { onAdd(name, author.ifBlank { name }, splitDirs(read), splitDirs(write), shtab) },
+                onClick = { onAdd(name, author.ifBlank { name }, splitDirs(read), splitDirs(write), shtab, hours) },
                 colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink),
             ) { Text("Додати") }
         },

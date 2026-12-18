@@ -22,6 +22,7 @@ Commands:
   python pocket_mcp.py remove NAME | newtoken NAME
 Env: POCKET_PORT (8765), POCKET_ADMIN_PORT (8766)
 """
+from datetime import datetime
 import json
 import os
 import re
@@ -125,8 +126,29 @@ def _paths(lst):
     return [Path(x).expanduser().resolve() for x in lst]
 
 
+def expiry(value):
+    if value is None or value == "":
+        return None
+    if isinstance(value, str):
+        try:
+            dt = datetime.fromisoformat(value)
+            if dt.tzinfo is not None:
+                return dt.timestamp()
+        except (ValueError, OverflowError, OSError):
+            pass
+    raise ValueError("expires має бути ISO-часом із часовим поясом")
+
+
 class Agent:
+    def expired(self):
+        try:
+            end = expiry(self.expires)
+            return end is not None and time.time() >= end
+        except ValueError:
+            return True
+
     def __init__(self, name, d):
+        self.expires = d.get("expires")
         self.name = name
         self.author = d.get("author") or default_author(name)
         self.shtab = bool(d.get("shtab"))
@@ -571,6 +593,8 @@ def handle_rpc(ag, msg):
     def err(c, m):
         return {"jsonrpc": "2.0", "id": mid, "error": {"code": c, "message": m}}
 
+    if ag.expired():
+        return err(-32001, "access expired")
     tools = tools_for(ag)
     if method == "initialize":
         result = {"protocolVersion": params.get("protocolVersion", PROTOCOL), "capabilities": {"tools": {}},
@@ -653,7 +677,8 @@ def _mask(path):
 
 class MCP(Base):
     def _agent(self):
-        return current()[1].get(self.path.split("?")[0].rstrip("/") or "/")
+        agent = current()[1].get(self.path.split("?")[0].rstrip("/") or "/")
+        return agent if agent and not agent.expired() else None
 
     def _req_log(self, code):
         try:
@@ -735,7 +760,9 @@ def _ensure_dirs(dirs):
 
 def agent_json(conf, n, a):
     pub = public_url(conf)
-    return {"name": n, "author": a["author"], "enabled": a["enabled"], "shtab": a["shtab"],
+    # Only expose explicitly public settings; never spread the config or token.
+    options = {k: a[k] for k in ("expires", "approval", "hourly_limit") if k in a and a[k] is not None}
+    return {**options, "name": n, "author": a["author"], "enabled": a["enabled"], "shtab": a["shtab"],
             "read": a["read"], "write": a["write"], "url": f"{pub}/{a['token']}/mcp" if pub else ""}
 
 
@@ -778,12 +805,14 @@ def admin(method, path, body):
             name = str(b.get("name", "")).strip().lower()
             if not NAME_RE.match(name):
                 raise ValueError("ім'я: латинські літери, цифри, - або _, до 32 символів")
+            expiry(b.get("expires"))
             if name in agents:
                 raise ValueError(f"«{name}» вже є")
             agents[name] = {"token": secrets.token_urlsafe(24), "read": _clean_dirs(b.get("read", [f"{AI_DIR}/{name}"])),
                             "write": _clean_dirs(b.get("write", [])), "shtab": bool(b.get("shtab", False)),
                             "enabled": True, "author": str(b.get("author") or default_author(name)).strip()[:40]}
             _ensure_dirs(agents[name]["read"] + agents[name]["write"])
+            agents[name]["expires"] = b.get("expires")
             save_conf(conf)
             return agent_json(conf, name, agents[name])
         if len(parts) >= 2 and parts[0] == "agents":
@@ -793,6 +822,9 @@ def admin(method, path, body):
             a = agents[name]
             if method == "POST" and len(parts) == 2:
                 b = body or {}
+                if "expires" in b:
+                    expiry(b["expires"])
+                    a["expires"] = b["expires"]
                 for k in ("read", "write"):
                     if k in b:
                         a[k] = _clean_dirs(b[k])
