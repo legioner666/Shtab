@@ -548,5 +548,152 @@ class BridgeTest(unittest.TestCase):
         self.assertIn(key, self.tool("CL", "shtab_owner_answers")[0])
 
 
+    def test_memory_separate_process(self):
+        def local(code):
+            return subprocess.check_output(
+                [sys.executable, "-c", "import shi_memory as m;" + code],
+                cwd=BRIDGE.parent, env=self.env, text=True)
+        proposal = dict(new_facts=[], events=[], lessons=[], decisions=[
+            dict(kind="decision", importance=2, content="Повторити тест", reason="Перевірка")])
+        local(f'm.after_task({json.dumps(proposal)!r}, "cycle-3")')
+        key = next(a["id"] for a in self.admin("/inbox")[1]["asks"] if a["agent"] == "shi-memory")
+        url = f"/asks/{key}/answer"
+        choice = {"answer": "Зберегти"}
+        self.assertEqual(self.admin(url, choice, "bad")[0], 403)
+        self.assertEqual(self.admin(url, {"answer": "other"})[0], 400)
+        self.assertEqual(self.http(self.mp, "/admin" + url, choice)[0], 404)
+        self.assertEqual(json.loads(local('print(m.before_task("test"))')), [])
+        self.assertEqual(self.admin(url, choice)[0], 200)
+        self.assertEqual(len(json.loads(local('print(m.before_task("test"))'))), 1)
+        self.assertEqual(self.admin(url, {"answer": "Відхилити"})[0], 400)
+
+
+class MemoryTest(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import patch
+        sys.path.insert(0, str(BRIDGE.parent))
+        self.addCleanup(sys.path.pop, 0)
+        import shi_memory as mem
+        self.m = mem
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        self.path = home / ".pocket_mcp_owner.sqlite"
+        mock = patch.multiple(mem.bridge, OWNER_DB=self.path, LOG=home / "log")
+        mock.start()
+        self.addCleanup(mock.stop)
+
+    def payload(self, kind="fact", content="Локальний рендер", importance=3, reason="Для повтору"):
+        data = {field: [] for field in self.m.KINDS}
+        field = next(f for f,k in self.m.KINDS.items() if k == kind)
+        data[field].append(dict(kind=kind, content=content, importance=importance, reason=reason))
+        return json.dumps(data)
+
+    def rows(self):
+        with self.m.database() as db:
+            return db.execute("SELECT * FROM memories ORDER BY id").fetchall()
+
+    def test_strict_schema(self):
+        valid = self.payload()
+        for bad in ["{}", valid + "!", valid.replace('"fact"', '"decision"'),
+                    valid.replace('"kind":', '"status":"active","kind":'),
+                    valid.replace('"kind":', '"kind":"event","kind":'),
+                    self.payload(importance=True), self.payload(importance=0), self.payload(importance=6)]:
+            with self.assertLogs("shi.memory"), self.assertRaises(ValueError):
+                self.m.after_task(bad, "cycle-1")
+        self.assertEqual(self.rows(), [])
+
+    def test_secret_rejection(self):
+        marks = ["токен: example", "пароль: example", "API_KEY=example",
+                 "ключ доступу example", "1111 2222 3333 4444", "UA00" + "0"*25,
+                 "account number: example", "123456789012345", "Bearer example",
+                 "ghp_" + "Z"*30, "private key example", "pass\u200bword: example"]
+        with self.assertLogs("shi.memory", level="WARNING") as logs:
+            for mark in marks:
+                for field in ("reason","content"):
+                    self.assertFalse(self.m.after_task(self.payload(importance=5, **{field:mark}), "task-1"))
+                self.assertFalse(self.m.after_task(self.payload(), mark))
+        self.assertEqual(len(logs.output), 3*len(marks))
+        self.assertFalse(self.rows())
+        self.assertFalse(self.m.bridge.owner_inbox())
+        for mark in marks:
+            self.assertNotIn(mark, str(logs.output))
+            self.assertNotIn(mark.encode(), self.path.read_bytes())
+
+    def test_owner_only(self):
+        for args in [dict(kind="decision", importance=1), dict(importance=4),
+                     dict(content="Власник любить тишу"), dict(reason="Owner preference")]:
+            self.m.after_task(self.payload(**args), "job")
+        self.assertEqual(self.m.before_task("test"), "[]")
+        a,b,c,d = [r["ask_id"] for r in self.rows()]
+        self.assertEqual(len(self.m.bridge.owner_inbox()),4)
+        import sqlite3
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.m.bridge.owner_decide(a,"answer",{"answer":"ok"})
+        self.m.bridge.owner_decide(a,"answer",{"answer":"Зберегти"})
+        self.m.bridge.owner_decide(b,"answer",{"answer":"Відхилити"})
+        self.m.bridge.owner_decide(c,"cancel",{})
+        self.m.bridge.owner_decide(d,"snooze",{"until":time.time()+500})
+        self.assertEqual([r["status"] for r in self.rows()],["active","archived","archived","pending"])
+        self.assertNotIn("shi-memory", self.m.bridge.TOOLS)
+
+    def test_recall(self):
+        for n in range(22):
+            self.m.after_task(self.payload(kind="event",content=f"приклад {n}"),"job")
+        self.m.after_task(self.payload(kind="lesson",content="рендер",importance=1),"job")
+        self.assertTrue(self.m.archive(22))
+        context = json.loads(self.m.before_task("рендер"))
+        self.assertEqual(len(context),20)
+        self.assertEqual(context[0]["content"],"рендер")
+        rows = self.rows()
+        self.assertEqual(sum(r["use_count"] for r in rows),20)
+        self.assertEqual(sum(r["last_used_at"] is not None for r in rows),20)
+        self.assertEqual(rows[21]["use_count"],0)
+        self.assertEqual(len(rows),23)
+
+    def test_cycle(self):
+        events = []
+        def execute(task, memory):
+            events.append(json.loads(memory))
+            return "ok"
+        def propose(prompt, task, result):
+            self.assertEqual(result,"ok")
+            return self.payload()
+        for task in ("рендер", "Про власника"):
+            self.assertEqual(self.m.run_task(task,"cycle",execute,propose),"ok")
+        self.assertEqual([len(x) for x in events],[0,1])
+        self.assertEqual(self.rows()[-1]["status"],"pending")
+
+
+    def test_atomic_and_private(self):
+        import sqlite3
+        with self.m.database() as db:
+            db.execute("""CREATE TRIGGER simulate_error BEFORE INSERT ON memories
+                BEGIN SELECT RAISE(ABORT,'rollback'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.m.after_task(self.payload(kind="decision"),"job")
+        self.assertEqual(self.m.bridge.owner_inbox(),[])
+        self.assertEqual(self.rows(),[])
+
+    def test_declared_owner_and_isolation(self):
+        self.m.after_task(self.payload(),"job",owner_related=True)
+        row = self.rows()[0]
+        self.assertEqual(row["status"],"pending")
+        self.m.bridge.owner_decide(row["ask_id"],"answer",{"answer":"Зберегти"})
+        from types import SimpleNamespace
+        other = SimpleNamespace(id="abc", shtab=True)
+        self.assertEqual(json.loads(self.m.bridge.t_shtab_owner_answers(other))["answers"],[])
+        with self.assertRaises(ValueError):
+            self.m.bridge.t_shtab_ack_answer(other,row["ask_id"])
+
+    def test_recency_and_weight(self):
+        for weight in [1,1,3]:
+            self.m.after_task(self.payload(content=f"рядок {len(self.rows())}",importance=weight),"cycle")
+        with self.m.database() as db:
+            db.execute("UPDATE memories SET last_used_at=1 WHERE id IN (2,3)")
+        context=json.loads(self.m.before_task("тест"))
+        self.assertEqual([x["content"] for x in context],["рядок 2","рядок 0","рядок 1"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
