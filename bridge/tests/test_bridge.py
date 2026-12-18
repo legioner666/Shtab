@@ -1,0 +1,180 @@
+"""Тести моста pocket_mcp.py без телефона і без Notion: імітація Notion + тимчасова домашня папка.
+
+Запуск: python bridge/tests/test_bridge.py   (лише стандартна бібліотека)
+"""
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+BRIDGE = HERE.parent / "pocket_mcp.py"
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def wait(port):
+    for _ in range(50):
+        try:
+            socket.create_connection(("127.0.0.1", port), 0.2).close()
+            return
+        except OSError:
+            time.sleep(0.1)
+    raise RuntimeError(f"port {port} did not open")
+
+
+class BridgeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        home = Path(cls.tmp.name)
+        cls.home = home
+        (home / "pocket-agi").mkdir()
+        (home / "AI").mkdir()
+        (home / ".secrets").mkdir()
+        (home / ".secrets" / "notion").write_text("secret_TEST")
+        (home / "pocket-agi" / "core.py").write_text("print('core')")
+        (home / "AI" / "notes.md").write_text("нотатка")
+        cls.np, cls.mp, cls.ap = free_port(), free_port(), free_port()
+        env = dict(os.environ, HOME=str(home), POCKET_NOTION_API=f"http://127.0.0.1:{cls.np}",
+                   POCKET_PORT=str(cls.mp), POCKET_ADMIN_PORT=str(cls.ap))
+        cls.env = env
+        cls.notion = subprocess.Popen([sys.executable, str(HERE / "mock_notion.py"), str(cls.np)])
+        # конфіг з одним ШІ «claude» з відомим токеном
+        (home / ".pocket_mcp_agents.json").write_text(json.dumps({"agents": {"claude": {
+            "token": "CL", "read": [str(home / "pocket-agi")], "write": [str(home / "AI")]}}}))
+        cls.bridge = subprocess.Popen([sys.executable, str(BRIDGE)], env=env,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        wait(cls.np), wait(cls.mp), wait(cls.ap)
+        cls.code = (home / ".pocket_mcp_admin").read_text().strip()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.bridge.terminate()
+        cls.notion.terminate()
+        cls.bridge.wait(5)
+        cls.notion.wait(5)
+        cls.tmp.cleanup()
+
+    # --- helpers ---
+    def http(self, port, path, body=None, headers=None):
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method="POST" if body is not None else "GET",
+                                     data=json.dumps(body).encode() if body is not None else None,
+                                     headers={"Content-Type": "application/json", **(headers or {})})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                raw = r.read()
+                return r.status, json.loads(raw) if raw else None
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            return e.code, json.loads(raw) if raw else None
+
+    def admin(self, path, body=None, code=None):
+        return self.http(self.ap, "/admin" + path, body, {"X-Admin-Token": code or self.code})
+
+    def tool(self, token, name, args=None):
+        st, r = self.http(self.mp, f"/{token}/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                                      "params": {"name": name, "arguments": args or {}}})
+        self.assertEqual(st, 200)
+        if "error" in r:
+            return None, r["error"]["message"]
+        return r["result"]["content"][0]["text"], r["result"]["isError"]
+
+    def tools(self, token):
+        st, r = self.http(self.mp, f"/{token}/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        return [t["name"] for t in r["result"]["tools"]]
+
+    def token_of(self, name):
+        return json.loads((self.home / ".pocket_mcp_agents.json").read_text())["agents"][name]["token"]
+
+    # --- tests ---
+    def test_01_admin_needs_code(self):
+        self.assertEqual(self.admin("/status", code="WRONG")[0], 403)
+        st, s = self.admin("/status")
+        self.assertEqual(st, 200)
+        self.assertTrue(s["notion_key"])
+
+    def test_02_admin_not_on_mcp_port(self):
+        st, _ = self.http(self.mp, "/admin/status", headers={"X-Admin-Token": self.code})
+        self.assertEqual(st, 404)
+
+    def test_03_read_write_limits(self):
+        self.assertIn("core", self.tool("CL", "read_file", {"path": "core.py"})[0])
+        out, err = self.tool("CL", "write_file", {"path": "core.py", "content": "x"})
+        self.assertTrue(err)  # pocket-agi лише читання
+        out, err = self.tool("CL", "write_file", {"path": str(self.home / "AI" / "from-claude" / "a.md"), "content": "hi"})
+        self.assertFalse(err, out)
+        out, err = self.tool("CL", "read_file", {"path": str(self.home / ".secrets" / "notion")})
+        self.assertTrue(err)
+        out, err = self.tool("CL", "read_file", {"path": "../../etc/passwd"})
+        self.assertTrue(err)
+
+    def test_04_db_read_only(self):
+        import sqlite3
+        db = self.home / "pocket-agi" / "m.db"
+        c = sqlite3.connect(db)
+        c.execute("create table t(x)")
+        c.execute("insert into t values (1)")
+        c.commit()
+        c.close()
+        self.assertIn("[[1]]", self.tool("CL", "db_query", {"db": "m.db", "sql": "select x from t"})[0])
+        self.assertTrue(self.tool("CL", "db_query", {"db": "m.db", "sql": "delete from t"})[1])
+
+    def test_05_trash_and_move(self):
+        ai = self.home / "AI"
+        (ai / "old.txt").write_text("o")
+        self.assertFalse(self.tool("CL", "move", {"src": str(ai / "old.txt"), "dst": str(ai / "arch" / "old.txt")})[1])
+        self.assertFalse(self.tool("CL", "trash", {"path": str(ai / "arch")})[1])
+        self.assertTrue(any((ai / "_trash").rglob("old.txt")))
+        self.assertTrue(self.tool("CL", "trash", {"path": str(ai)})[1])  # корінь не можна
+
+    def test_06_agent_lifecycle_and_shtab(self):
+        st, a = self.admin("/agents", {"name": "gemini", "read": [str(self.home / "AI")], "shtab": True})
+        self.assertEqual(st, 200, a)
+        self.assertEqual(a["author"], "Gemini")
+        g = self.token_of("gemini")
+        names = self.tools(g)
+        self.assertIn("shtab_say", names)
+        self.assertNotIn("write_file", names)  # лише читання → інструментів запису не видно
+        self.assertIn("created task", self.tool(g, "shtab_new_task", {"title": "T", "executor": "GPT"})[0])
+        self.assertTrue(self.tool(g, "shtab_update_task", {"task_id": "1", "status": "Готово"})[1])  # чужа задача
+        self.assertIn("sent", self.tool(g, "shtab_say", {"text": "привіт"})[0])
+        self.assertIn("Gemini → Усім: привіт", self.tool(g, "shtab_chat", {})[0])
+        # вимкнення діє одразу
+        self.admin("/agents/gemini", {"enabled": False})
+        self.assertEqual(self.http(self.mp, f"/{g}/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"})[0], 404)
+        # новий ключ: старий не працює
+        self.admin("/agents/gemini", {"enabled": True})
+        self.admin("/agents/gemini/token", {})
+        self.assertEqual(self.http(self.mp, f"/{g}/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"})[0], 404)
+        self.assertEqual(self.admin("/agents/gemini/delete", {})[0], 200)
+
+    def test_07_claude_without_shtab(self):
+        self.assertNotIn("shtab_chat", self.tools("CL"))
+
+    def test_08_bad_admin_input(self):
+        self.assertEqual(self.admin("/agents", {"name": "Bad Name"})[0], 400)
+        self.assertEqual(self.admin("/agents", {"name": "x", "read": ["/"]})[0], 400)
+        self.assertEqual(self.admin("/public_url", {"url": "http://insecure"})[0], 400)
+
+    def test_09_log_written(self):
+        st, r = self.admin("/log")
+        self.assertTrue(any("**claude**" in l for l in r["lines"]))
+        self.assertFalse(any("secret_TEST" in l for l in r["lines"]))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
