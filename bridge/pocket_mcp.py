@@ -22,7 +22,9 @@ Commands:
   python pocket_mcp.py remove NAME | newtoken NAME
 Env: POCKET_PORT (8765), POCKET_ADMIN_PORT (8766)
 """
+from datetime import datetime
 import json
+import base64
 import os
 import re
 import secrets
@@ -37,7 +39,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "6.1"
+VERSION = "6.2"
 HOME = Path("~").expanduser()
 CONF = HOME / ".pocket_mcp_agents.json"
 ADMIN_FILE = HOME / ".pocket_mcp_admin"
@@ -49,6 +51,8 @@ PORT = int(os.environ.get("POCKET_PORT", "8765"))
 ADMIN_PORT = int(os.environ.get("POCKET_ADMIN_PORT", "8766"))
 AI_DIR = "/storage/emulated/0/Download/AI"
 MAX_ROWS, MAX_BYTES, MAX_WRITE = 200, 200_000, 2_000_000
+MAX_BINARY = 5 * 1024 * 1024
+MAX_ENCODED = 4 * ((MAX_BINARY + 2) // 3)
 PROTOCOL = "2025-06-18"
 
 # Notion databases of «Штаб»
@@ -64,7 +68,7 @@ DENY_DIRS = {".ssh", ".gnupg", ".config", ".termux", ".git", ".secrets", "__pyca
 DENY_NAMES = {".pocket_mcp_token", ".pocket_mcp_agents.json", ".pocket_mcp_admin", "pocket_mcp_log.md", ".env",
               ".netrc", ".bash_history", ".python_history", "id_rsa", "id_ed25519"}
 DENY_SUFFIX = (".key", ".pem", ".p12", ".keystore", ".jks")
-DENY_WORDS = ("token", "secret", "password", "credential")
+DENY_WORDS = (".pocket_mcp_limits", "token", "secret", "password", "credential")
 
 _log_lock = threading.Lock()
 _conf_lock = threading.RLock()
@@ -82,6 +86,7 @@ def save_conf(conf):
     tmp.write_text(json.dumps(conf, indent=2, ensure_ascii=False))
     os.chmod(tmp, 0o600)
     tmp.replace(CONF)
+    _cache["mtime"] = None
 
 
 def load_conf():
@@ -89,7 +94,7 @@ def load_conf():
         if not CONF.exists():
             old = HOME / ".pocket_mcp_token"  # keep the link from earlier versions working
             token = old.read_text().strip() if old.exists() else secrets.token_urlsafe(24)
-            save_conf({"agents": {"claude": {"token": token, "read": ["~/pocket-agi"], "write": [AI_DIR]}}})
+            save_conf({"agents": {"claude": {"token": token, "read": [AI_DIR + "/claude"], "write": []}}})
         conf = json.loads(CONF.read_text())
     for n, a in conf["agents"].items():
         a.setdefault("enabled", True)
@@ -97,6 +102,7 @@ def load_conf():
         a.setdefault("author", default_author(n))
         a.setdefault("read", [])
         a.setdefault("write", [])
+        a.setdefault("hourly_limit", 60)
     return conf
 
 
@@ -124,10 +130,34 @@ def _paths(lst):
     return [Path(x).expanduser().resolve() for x in lst]
 
 
+def expiry(value):
+    if value is None or value == "":
+        return None
+    if isinstance(value, str):
+        try:
+            dt = datetime.fromisoformat(value)
+            if dt.tzinfo is not None:
+                return dt.timestamp()
+        except (ValueError, OverflowError, OSError):
+            pass
+    raise ValueError("expires має бути ISO-часом із часовим поясом")
+
+
 class Agent:
+    def expired(self):
+        try:
+            end = expiry(self.expires)
+            return end is not None and time.time() >= end
+        except ValueError:
+            return True
+
     def __init__(self, name, d):
+        self.expires = d.get("expires")
         self.name = name
+        self.hourly_limit = d.get("hourly_limit", 60)
         self.author = d.get("author") or default_author(name)
+        self.approval = bool(d.get("approval"))
+        self.identity = d["token"]
         self.shtab = bool(d.get("shtab"))
         self.write = _paths(d.get("write", []))
         self.read = _paths(d.get("read", []))
@@ -152,7 +182,7 @@ def log(agent, tool, args, ok, note=""):
     short = {}
     for k, v in args.items():
         s = str(v)
-        short[k] = f"<{len(s)} chars>" if k in ("content", "text", "details", "result") else (s if len(s) < 120 else s[:117] + "...")
+        short[k] = f"<{len(s)} chars>" if k in ("query", "content", "text", "details", "result") else (s if len(s) < 120 else s[:117] + "...")
     line = (f"- {time.strftime('%Y-%m-%d %H:%M:%S')} **{agent}** {tool} {json.dumps(short, ensure_ascii=False)} → "
             f"{'ok' if ok else 'ERROR ' + note[:200]}\n")
     with _log_lock:
@@ -230,6 +260,36 @@ def t_read_file(ag, path):
     return readable(ag, path).read_bytes()[:MAX_BYTES].decode("utf-8", errors="replace")
 
 
+def t_search_files(ag, query, path="."):
+    if not isinstance(query, str) or not query.strip() or len(query) > 1024:
+        raise ValueError("query must contain 1–1024 characters")
+    base = readable(ag, path)
+    files = [base] if base.is_file() else _walk(base, 20000)
+    matches = []
+    for candidate in files:
+        try:
+            if candidate.is_symlink() or any(x.name.startswith(".") or _denied(x)
+                                            for x in candidate.parents if x != base and base in x.parents):
+                continue
+            p = readable(ag, str(candidate))
+            if p.name.startswith(".") or not p.is_file() or p.stat().st_size > MAX_WRITE:
+                continue
+            with p.open("rb") as stream:
+                raw = stream.read(MAX_WRITE + 1)
+            if len(raw) > MAX_WRITE or b"\0" in raw:
+                continue
+            lines = raw.decode("utf-8").splitlines()
+        except (OSError, ValueError, RuntimeError):
+            continue
+        for number, line in enumerate(lines, 1):
+            pos = line.find(query)
+            if pos >= 0:
+                matches.append(f"{_show(ag, p)}:{number}:{line[max(0, pos-80):pos+240]}")
+                if len(matches) == MAX_ROWS:
+                    return "\n".join(matches)
+    return "\n".join(matches) or "(no matches)"
+
+
 def t_list_dbs(ag):
     out = [_show(ag, p) for r in ag.read for p in _walk(r, 20000) if p.suffix in (".db", ".sqlite", ".sqlite3")]
     return "\n".join(out) or "(no .db files found)"
@@ -291,6 +351,56 @@ def t_write_file(ag, path, content, mode="create"):
     else:
         raise ValueError("mode must be create, overwrite or append")
     return f"{mode}: {p} ({len(data)} B)"
+
+
+CHUNK_DEFAULT, CHUNK_MAX = 256 * 1024, 1024 * 1024
+
+
+def t_read_file_base64(ag, path, offset=0, length=CHUNK_DEFAULT):
+    """Read a binary file in chunks: a whole 5 MiB file at once would overflow any AI's context."""
+    p = readable(ag, path)
+    if not p.is_file():
+        raise ValueError("regular file required")
+    size = p.stat().st_size
+    if size > MAX_BINARY:
+        raise ValueError("file exceeds 5 MiB")
+    offset, length = int(offset), int(length)
+    if offset < 0 or not 1 <= length <= CHUNK_MAX:
+        raise ValueError(f"offset >= 0, length 1..{CHUNK_MAX}")
+    with p.open("rb") as stream:
+        stream.seek(offset)
+        data = stream.read(length)
+    return json.dumps({"size": size, "offset": offset, "length": len(data),
+                       "more": offset + len(data) < size, "data": base64.b64encode(data).decode("ascii")})
+
+
+def t_write_file_base64(ag, path, content, mode="create"):
+    p = writable(ag, path)
+    if mode not in ("create", "overwrite"):
+        raise ValueError("mode must be create or overwrite")
+    if not isinstance(content, str) or len(content) > MAX_ENCODED:
+        raise ValueError("invalid or oversized base64")
+    data = base64.b64decode(content, validate=True)
+    if len(data) > MAX_BINARY:
+        raise ValueError("content exceeds 5 MiB")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if mode == "overwrite" and p.exists():
+        if not p.is_file():
+            raise ValueError("regular file required")
+        backup = p.with_name(p.name + ".bak")
+        if backup.exists():
+            backup = p.with_name(p.name + "." + secrets.token_hex(6) + ".bak")
+        writable(ag, str(backup))
+        with p.open("rb") as src, backup.open("xb") as dest:
+            shutil.copyfileobj(src, dest)
+        scratch = p.with_name(p.name + "." + secrets.token_hex(12) + ".tmp")
+        with scratch.open("xb") as stream:
+            stream.write(data)
+        scratch.replace(p)
+        return f"overwritten {p} (previous version saved as {backup.name})"
+    with p.open("xb") as stream:
+        stream.write(data)
+    return f"created {p} ({len(data)} B)"
 
 
 def t_make_dir(ag, path):
@@ -483,6 +593,37 @@ def t_shtab_update_task(ag, task_id, status, result=""):
     return f"task {row['id']} → {status}"
 
 
+_owner_task_lock = threading.Lock()
+
+
+def owner_task(body):
+    code = str(body.get("code", ""))
+    status = body.get("status", "")
+    reply = body.get("reply", "").strip()
+    if not re.fullmatch(r"(?:AGI-TASK-)?[0-9]+", code):
+        raise ValueError("Немає номера задачі")
+    if status and status not in AI_STATUSES + ["Нове"]:
+        raise ValueError("Невідомий статус")
+    if not status and not reply:
+        raise ValueError("Немає змін")
+    with _owner_task_lock:
+        pg = _find_task(code)
+        if body.get("page") and pg["id"].replace("-", "") != body["page"].replace("-", ""):
+            raise ValueError("Номер задачі не відповідає сторінці")
+        props = {}
+        if status:
+            props["Статус"] = {"status": {"name": status}}
+        if reply:
+            prop = pg["properties"].get("Результат", {})
+            old = _plain(prop)
+            text = (old + "\n\n" if old else "") + time.strftime("%Y-%m-%d (Власник): ") + reply
+            if len(prop.get("rich_text", [])) >= 25 or len(text) > 40000:
+                raise ValueError("Довгий результат, допиши в Notion")
+            props["Результат"] = {"rich_text": _rt(text)}
+        notion("PATCH", f"/pages/{pg['id']}", {"properties": props})
+        return {"saved": True}
+
+
 def t_shtab_chat(ag, limit=20):
     _need_shtab(ag)
     limit = max(1, min(int(limit), 60))
@@ -527,6 +668,9 @@ TOOLS = {
     "list_files": (t_list_files, "List files (size, modified time) in an allowed folder. Relative paths start from the "
                    "default folder; absolute paths also work.", _s({"path": STR}, []), R),
     "read_file": (t_read_file, "Read a text file in an allowed folder (first 200 KB).", _s({"path": STR}, ["path"]), R),
+    "search_files": (t_search_files, "Find literal text in UTF-8 files up to 2 MB. Max 200 matching lines in "
+                     "20,000 files. Default path is the first allowed folder.",
+                     _s({"query": STR, "path": STR}, ["query"]), R),
     "list_dbs": (t_list_dbs, "List SQLite databases in your allowed folders.", _s({}, []), R),
     "db_schema": (t_db_schema, "Show CREATE statements of a SQLite database.", _s({"db": STR}, ["db"]), R),
     "db_query": (t_db_query, "Run a read-only SQL query (SELECT/WITH) on a SQLite database, max 200 rows.",
@@ -535,6 +679,13 @@ TOOLS = {
                    "overwrite (saves old version as .bak), append.",
                    _s({"path": STR, "content": STR, "mode": EN(["create", "overwrite", "append"])},
                       ["path", "content"]), W),
+    "read_file_base64": (t_read_file_base64, "Read a binary file (up to 5 MiB) as standard Base64 in chunks: "
+                         "returns JSON {size, offset, length, more, data}. Default chunk 256 KiB, max 1 MiB; "
+                         "call again with the next offset while more is true.",
+                         _s({"path": STR, "offset": {"type": "integer"}, "length": {"type": "integer"}}, ["path"]), R),
+    "write_file_base64": (t_write_file_base64, "Write standard Base64 (5 MiB decoded); overwrite keeps a backup.",
+                          _s({"path": STR, "content": STR, "mode": EN(["create", "overwrite"])},
+                             ["path", "content"]), W),
     "make_dir": (t_make_dir, "Create a folder inside a [write] folder.", _s({"path": STR}, ["path"]), W),
     "move": (t_move, "Move or rename a file/folder inside [write] folders. If dst is an existing folder, moves into it. "
              "Never overwrites.", _s({"src": STR, "dst": STR}, ["src", "dst"]), W),
@@ -561,7 +712,84 @@ def tools_for(ag):
             if t[3] == R or (t[3] == W and ag.write) or (t[3] == S and ag.shtab)}
 
 
+def validate_limit(value):
+    if type(value) is not int or not 1 <= value <= 10000:
+        raise ValueError("hourly_limit має бути цілим числом від 1 до 10000")
+    return value
+
+
+def reserve_action(ag):
+    # Count attempts before dispatch so parallel requests cannot overspend.
+    db = sqlite3.connect(HOME / ".pocket_mcp_limits.sqlite")
+    try:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS actions(agent TEXT, at REAL)")
+            db.execute("CREATE INDEX IF NOT EXISTS by_agent ON actions(agent, at)")
+            now = time.time()
+            db.execute("DELETE FROM actions WHERE at <= ?", (now - 3600,))
+            used = db.execute("SELECT COUNT(*) FROM actions WHERE agent=?", (ag.name,)).fetchone()[0]
+            if used >= validate_limit(ag.hourly_limit):
+                raise ValueError("hourly action limit reached")
+            db.execute("INSERT INTO actions VALUES (?, ?)", (ag.name, now))
+    finally:
+        db.close()
+
+
 # ---------------- MCP / JSON-RPC ----------------
+# Memory only: never persist pending payloads or replay them after restart.
+_pending = {}
+_pending_lock = threading.Lock()
+
+
+def needs_approval(name, args):
+    return name in ("move", "trash", "shtab_new_task") or (
+        name in ("write_file", "write_file_base64") and args.get("mode") == "overwrite")
+
+
+def enqueue(ag, name, args):
+    if name == "move":
+        writable(ag, args["src"])
+        writable(ag, args["dst"])
+    elif name != "shtab_new_task":
+        writable(ag, args["path"])
+    with _pending_lock:
+        if len(_pending) >= 20 or len(json.dumps(args, ensure_ascii=False).encode()) > 500_000:
+            raise ValueError("approval queue or request too large")
+        key = secrets.token_hex(12)
+        _pending[key] = (ag, name, args)
+    return f"чекає підтвердження, id={key}"
+
+
+def decide(key, approve, agents):
+    with _pending_lock:
+        if key not in _pending:
+            raise LookupError("Запит уже оброблено або міст перезапущено")
+        original, name, args = _pending.pop(key)
+    if not approve:
+        log(original.name, "reject", {"id": key}, True)
+        return {"approved": False}
+    try:
+        data = agents.get(original.name)
+        if not data or not data["enabled"] or data["token"] != original.identity:
+            raise ValueError("Доступ відкликано")
+        agent = Agent(original.name, data)
+        if data.get("expires"):
+            from datetime import datetime
+            if datetime.fromisoformat(data["expires"]).timestamp() <= time.time():
+                raise ValueError("Доступ прострочено")
+        if (not agent.approval or name not in tools_for(agent)
+                or agent.write != original.write or agent.default != original.default
+                or agent.author != original.author):
+            raise ValueError("Права змінилися, потрібен новий запит")
+        tools_for(agent)[name][0](agent, **args)
+    except Exception:
+        log(original.name, name, {"approval": key}, False, "approval failed")
+        raise ValueError("Не вдалося виконати запит. Перевір права та стан дії") from None
+    log(original.name, name, {"approval": key}, True)
+    return {"approved": True}
+
+
 def handle_rpc(ag, msg):
     mid, method, params = msg.get("id"), msg.get("method", ""), msg.get("params") or {}
     if mid is None:
@@ -570,6 +798,8 @@ def handle_rpc(ag, msg):
     def err(c, m):
         return {"jsonrpc": "2.0", "id": mid, "error": {"code": c, "message": m}}
 
+    if ag.expired():
+        return err(-32001, "access expired")
     tools = tools_for(ag)
     if method == "initialize":
         result = {"protocolVersion": params.get("protocolVersion", PROTOCOL), "capabilities": {"tools": {}},
@@ -585,8 +815,19 @@ def handle_rpc(ag, msg):
         name, args = params.get("name"), params.get("arguments") or {}
         if name not in tools:
             return err(-32602, f"unknown tool {name}")
+        if tools[name][3] == W or name in ("shtab_new_task", "shtab_update_task", "shtab_say"):
+            try:
+                reserve_action(ag)
+            except (ValueError, sqlite3.Error) as exc:
+                reason = str(exc) if isinstance(exc, ValueError) else "action counter unavailable"
+                log(ag.name, name, {}, False, reason)
+                return {"jsonrpc": "2.0", "id": mid, "result": {
+                    "content": [{"type": "text", "text": "Error: " + reason}], "isError": True}}
         try:
-            text, ok = tools[name][0](ag, **args), True
+            if ag.approval and needs_approval(name, args):
+                text, ok = enqueue(ag, name, args), True
+            else:
+                text, ok = tools[name][0](ag, **args), True
         except TypeError as e:
             text, ok = f"Error: bad arguments ({e})", False
         except Exception as e:
@@ -626,6 +867,7 @@ class Base(BaseHTTPRequestHandler):
 
     def _body(self):
         self._consumed = True
+        limit = getattr(self, "body_limit", 1_000_000)
         if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
             raw = b""
             while True:
@@ -635,11 +877,11 @@ class Base(BaseHTTPRequestHandler):
                     break
                 raw += self.rfile.read(size)
                 self.rfile.readline()
-                if len(raw) > 1_000_000:
+                if len(raw) > limit:
                     raise ValueError("too large")
         else:
             n = int(self.headers.get("Content-Length", "0") or 0)
-            if n > 1_000_000:
+            if not 0 <= n <= limit:
                 raise ValueError("too large")
             raw = self.rfile.read(n)
         return json.loads(raw or b"null")
@@ -651,8 +893,11 @@ def _mask(path):
 
 
 class MCP(Base):
+    body_limit = MAX_ENCODED + 65536
+
     def _agent(self):
-        return current()[1].get(self.path.split("?")[0].rstrip("/") or "/")
+        agent = current()[1].get(self.path.split("?")[0].rstrip("/") or "/")
+        return agent if agent and not agent.expired() else None
 
     def _req_log(self, code):
         try:
@@ -685,10 +930,20 @@ class MCP(Base):
         except Exception:
             return self._send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
         if isinstance(msg, list):
-            out = [r for r in (handle_rpc(ag, m) for m in msg if isinstance(m, dict)) if r is not None]
+            out = []
+            for item in msg:
+                if not isinstance(item, dict):
+                    continue
+                if self._agent() is None:
+                    return self._send(404)
+                reply = handle_rpc(ag, item)
+                if reply is not None:
+                    out.append(reply)
             return self._send(200, out) if out else self._send(202)
         if not isinstance(msg, dict):
             return self._send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid"}})
+        if self._agent() is None:  # switched off (panic/expired) while the request was in flight
+            return self._send(404)
         if msg.get("method") == "initialize":
             self.extra_headers = {"Mcp-Session-Id": secrets.token_hex(16)}
         r = handle_rpc(ag, msg)
@@ -724,11 +979,16 @@ def _ensure_dirs(dirs):
 
 def agent_json(conf, n, a):
     pub = public_url(conf)
-    return {"name": n, "author": a["author"], "enabled": a["enabled"], "shtab": a["shtab"],
+    # Only expose explicitly public settings; never spread the config or token.
+    options = {k: a[k] for k in ("expires", "approval", "hourly_limit") if k in a and a[k] is not None}
+    return {**options, "name": n, "author": a["author"], "enabled": a["enabled"], "shtab": a["shtab"],
             "read": a["read"], "write": a["write"], "url": f"{pub}/{a['token']}/mcp" if pub else ""}
 
 
 def admin(method, path, body):
+    decision = re.fullmatch(r"/admin/approvals/([a-f0-9]{24})/(approve|reject)", path)
+    if method == "POST" and decision:
+        return decide(decision[1], decision[2] == "approve", load_conf()["agents"])
     with _conf_lock:
         conf = load_conf()
         agents = conf["agents"]
@@ -737,6 +997,13 @@ def admin(method, path, body):
         if method == "GET" and parts == ["status"]:
             return {"version": VERSION, "public_url": public_url(conf), "public_url_fixed": bool(conf.get("public_url")),
                     "agents": len(agents), "notion_key": NOTION_KEY.exists()}
+        if method == "POST" and parts == ["panic"]:
+            count = sum(bool(a["enabled"]) for a in agents.values())
+            for agent in agents.values():
+                agent["enabled"] = False
+            save_conf(conf)
+            log("admin", "panic", {"disabled": count}, True)
+            return {"disabled": count}
         if method == "POST" and parts == ["public_url"]:
             url = str((body or {}).get("url", "")).strip().rstrip("/")
             if url and not url.startswith("https://"):
@@ -749,6 +1016,11 @@ def admin(method, path, body):
             return {"public_url": public_url(conf)}
         if method == "GET" and parts == ["agents"]:
             return {"agents": [agent_json(conf, n, a) for n, a in agents.items()], "public_url": public_url(conf)}
+        if method == "GET" and parts == ["approvals"]:
+            with _pending_lock:
+                return {"pending": [{"id": key, "agent": ag.name, "tool": name,
+                                     "root": str(ag.default), "arguments": args}
+                                    for key, (ag, name, args) in _pending.items()]}
         if method == "GET" and parts == ["log"]:
             try:
                 lines = LOG.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -760,12 +1032,16 @@ def admin(method, path, body):
             name = str(b.get("name", "")).strip().lower()
             if not NAME_RE.match(name):
                 raise ValueError("ім'я: латинські літери, цифри, - або _, до 32 символів")
+            expiry(b.get("expires"))
             if name in agents:
                 raise ValueError(f"«{name}» вже є")
-            agents[name] = {"token": secrets.token_urlsafe(24), "read": _clean_dirs(b.get("read", [AI_DIR])),
+            agents[name] = {"token": secrets.token_urlsafe(24), "read": _clean_dirs(b.get("read", [f"{AI_DIR}/{name}"])),
                             "write": _clean_dirs(b.get("write", [])), "shtab": bool(b.get("shtab", False)),
+                            "approval": bool(b.get("approval", False)),
                             "enabled": True, "author": str(b.get("author") or default_author(name)).strip()[:40]}
+            agents[name]["hourly_limit"] = validate_limit(b.get("hourly_limit", 60))
             _ensure_dirs(agents[name]["read"] + agents[name]["write"])
+            agents[name]["expires"] = b.get("expires")
             save_conf(conf)
             return agent_json(conf, name, agents[name])
         if len(parts) >= 2 and parts[0] == "agents":
@@ -775,13 +1051,18 @@ def admin(method, path, body):
             a = agents[name]
             if method == "POST" and len(parts) == 2:
                 b = body or {}
+                if "expires" in b:
+                    expiry(b["expires"])
+                    a["expires"] = b["expires"]
                 for k in ("read", "write"):
                     if k in b:
                         a[k] = _clean_dirs(b[k])
                         _ensure_dirs(a[k])
-                for k in ("shtab", "enabled"):
+                for k in ("shtab", "enabled", "approval"):
                     if k in b:
                         a[k] = bool(b[k])
+                if "hourly_limit" in b:
+                    a["hourly_limit"] = validate_limit(b["hourly_limit"])
                 if str(b.get("author", "")).strip():
                     a["author"] = str(b["author"]).strip()[:40]
                 save_conf(conf)
@@ -803,6 +1084,15 @@ class Admin(Base):
         if not secrets.compare_digest(given.encode(), admin_token().encode()):
             return self._send(403, {"error": "Невірний код. У Termux: python ~/pocket_mcp.py pair"})
         try:
+            if method == "POST" and self.path == "/admin/task":
+                data = self._body() or {}
+                try:
+                    result = owner_task(data)
+                except Exception:
+                    log("owner", "task", {}, False, "update failed")
+                    return self._send(400, {"error": "Перевір номер задачі, розмір відповіді та з’єднання з Notion"})
+                log("owner", "task", {"code": data["code"]}, True)
+                return self._send(200, result)
             body = self._body() if method == "POST" else None
             return self._send(200, admin(method, self.path, body))
         except LookupError as e:
@@ -844,7 +1134,7 @@ def main(argv):
         print(f"Код для «Штабу» (вкладка «Доступи»): {admin_token()}\nНікому його не пересилай.")
     elif cmd == "add" and len(argv) > 1:
         try:
-            a = admin("POST", "/admin/agents", {"name": argv[1], "read": _opt(argv, "--read") or [AI_DIR],
+            a = admin("POST", "/admin/agents", {"name": argv[1], "read": _opt(argv, "--read") or [f"{AI_DIR}/{argv[1].lower().strip()}"],
                                                 "write": _opt(argv, "--write") or [], "shtab": "--shtab" in argv})
         except Exception as e:
             sys.exit(str(e))

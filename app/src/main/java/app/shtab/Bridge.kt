@@ -16,8 +16,10 @@ data class AiAgent(
     val author: String,
     val enabled: Boolean,
     val shtab: Boolean,
+    val approval: Boolean,
     val read: List<String>,
     val write: List<String>,
+    val expires: String,
     val url: String,
 )
 
@@ -70,11 +72,20 @@ class Bridge(context: Context) {
             }
         }
 
+    suspend fun editTask(task: Task, status: String, reply: String) {
+        val body = JSONObject().put("code", task.code.ifBlank { task.id })
+            .put("status", status).put("reply", reply)
+        if (task.id.replace("-", "").matches(Regex("[a-fA-F0-9]{32}"))) body.put("page", task.id)
+        if (!call("/admin/task", "POST", body).getBoolean("saved")) throw HubException("Не збережено")
+    }
+
     private fun list(a: JSONArray?): List<String> =
         if (a == null) emptyList() else (0 until a.length()).map { a.optString(it) }
 
     private fun agent(o: JSONObject) = AiAgent(
+        expires = o.optString("expires"),
         name = o.optString("name"), author = o.optString("author"),
+        approval = o.optBoolean("approval"),
         enabled = o.optBoolean("enabled", true), shtab = o.optBoolean("shtab", false),
         read = list(o.optJSONArray("read")), write = list(o.optJSONArray("write")), url = o.optString("url"),
     )
@@ -92,11 +103,12 @@ class Bridge(context: Context) {
         return (0 until arr.length()).map { agent(arr.getJSONObject(it)) }
     }
 
-    suspend fun add(name: String, author: String, read: List<String>, write: List<String>, shtab: Boolean): AiAgent =
+    suspend fun add(name: String, author: String, read: List<String>, write: List<String>, shtab: Boolean, hours: Int): AiAgent =
         agent(
             call(
                 "/admin/agents", "POST",
                 JSONObject().put("name", name).put("author", author)
+                    .put("expires", if (hours == 0) "" else java.time.Instant.now().plusSeconds(hours * 3600L).toString())
                     .put("read", JSONArray(read)).put("write", JSONArray(write)).put("shtab", shtab),
             )
         )
@@ -109,6 +121,16 @@ class Bridge(context: Context) {
 
     suspend fun setShtab(name: String, on: Boolean) = update(name, JSONObject().put("shtab", on))
 
+    suspend fun approvals(): List<JSONObject> {
+        val arr = call("/admin/approvals").getJSONArray("pending")
+        return (0 until arr.length()).map { arr.getJSONObject(it) }
+    }
+
+    suspend fun decide(id: String, yes: Boolean) {
+        val action = if (yes) "approve" else "reject"
+        call("/admin/approvals/${enc(id)}/$action", "POST", JSONObject())
+    }
+
     suspend fun setFolders(name: String, read: List<String>, write: List<String>) =
         update(name, JSONObject().put("read", JSONArray(read)).put("write", JSONArray(write)))
 
@@ -118,7 +140,14 @@ class Bridge(context: Context) {
         call("/admin/agents/${enc(name)}/delete", "POST", JSONObject())
     }
 
+    suspend fun panic(): Int = call("/admin/panic", "POST", JSONObject()).getInt("disabled")
+
     suspend fun log(): List<String> = list(call("/admin/log").optJSONArray("lines"))
+
+    suspend fun pendingIds(): List<String> {
+        val arr = call("/admin/approvals").getJSONArray("pending")
+        return (0 until arr.length()).map { arr.getJSONObject(it).getString("id") }
+    }
 
     suspend fun setPublicUrl(url: String): String =
         call("/admin/public_url", "POST", JSONObject().put("url", url)).optString("public_url")

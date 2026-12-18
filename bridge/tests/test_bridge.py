@@ -107,9 +107,37 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertTrue(s["notion_key"])
 
+    def test_expiry(self):
+        from datetime import datetime, timezone
+        path = "/agents/claude"
+        self.addCleanup(self.admin, path, {"expires": ""})
+        self.assertEqual(self.admin(path, {"expires": "2027-01-01T10:00"})[0], 400)
+        end = datetime.fromtimestamp(time.time() + 1, timezone.utc).isoformat()
+        self.assertEqual(self.admin(path, {"expires": end})[1]["expires"], end)
+        self.assertIn("read_file", self.tools("CL"))
+        time.sleep(1.05)
+        self.assertEqual(self.http(self.mp, "/CL/mcp", {})[0], 404)
+        self.admin(path, {"expires": ""})
+        self.assertIn("read_file", self.tools("CL"))
+
     def test_02_admin_not_on_mcp_port(self):
         st, _ = self.http(self.mp, "/admin/status", headers={"X-Admin-Token": self.code})
         self.assertEqual(st, 404)
+
+    def test_limit(self):
+        path = "/agents/limited"
+        self.admin("/agents", {"name": "limited", "hourly_limit": 1, "read": [],
+                               "write": [str(self.home / "AI")], "shtab": True})
+        self.addCleanup(self.admin, path + "/delete", {})
+        token = self.token_of("limited")
+        self.assertEqual(self.admin(path, {"hourly_limit": True})[0], 400)
+        self.assertFalse(self.tool(token, "write_file", {"path": "one", "content": "ok"})[1])
+        self.assertIn("hourly action limit", self.tool(token, "shtab_new_task", {"title": "X", "executor": "GPT"})[0])
+        self.assertIn("ERROR", self.admin("/log")[1]["lines"][0])
+        self.assertEqual(self.tool(token, "read_file", {"path": "one"})[0], "ok")
+        self.assertTrue(self.tool(token, "trash", {"path": "one"})[1])
+        self.admin(path, {"hourly_limit": 2})
+        self.assertFalse(self.tool(token, "trash", {"path": "one"})[1])
 
     def test_03_read_write_limits(self):
         self.assertIn("core", self.tool("CL", "read_file", {"path": "core.py"})[0])
@@ -122,6 +150,22 @@ class BridgeTest(unittest.TestCase):
         out, err = self.tool("CL", "read_file", {"path": "../../etc/passwd"})
         self.assertTrue(err)
 
+    def test_search_files(self):
+        root = self.home / "pocket-agi" / "search"
+        root.mkdir()
+        (root / "a.md").write_text("рядок\n" + "needle\n" * 210)
+        (root / "0.key").write_text("needle")
+        (root / "1.bin").write_bytes(b"needle\0")
+        (root / "2").symlink_to(self.home / ".secrets" / "notion")
+        (root / "3").symlink_to(root / "0.key")
+        out, err = self.tool("CL", "search_files", {"query": "needle", "path": "search"})
+        self.assertFalse(err)
+        self.assertEqual(len(out.splitlines()), 200)
+        self.assertEqual(out.splitlines()[0], "search/a.md:2:needle")
+        self.assertEqual(self.tool("CL", "search_files", {"query": "TEST"})[0], "(no matches)")
+        self.assertTrue(self.tool("CL", "search_files", {"query": "x", "path": ".."})[1])
+        self.assertTrue(self.tool("CL", "search_files", {"query": ""})[1])
+
     def test_04_db_read_only(self):
         import sqlite3
         db = self.home / "pocket-agi" / "m.db"
@@ -132,6 +176,38 @@ class BridgeTest(unittest.TestCase):
         c.close()
         self.assertIn("[[1]]", self.tool("CL", "db_query", {"db": "m.db", "sql": "select x from t"})[0])
         self.assertTrue(self.tool("CL", "db_query", {"db": "m.db", "sql": "delete from t"})[1])
+
+    def test_owner_approval(self):
+        ai = self.home / "AI"
+        src, dst = ai / "before", ai / "after"
+        src.write_text("before")
+        path = "/agents/claude"
+        self.admin(path, {"approval": True})
+        self.addCleanup(self.admin, path, {"approval": False, "enabled": True})
+        def queue(name, args):
+            reply, err = self.tool("CL", name, args)
+            self.assertFalse(err, reply)
+            key = self.admin("/approvals")[1]["pending"][0]["id"]
+            self.assertIn(key, reply)
+            return "/approvals/" + key
+        request = queue("write_file", {"path": str(src), "content": "after", "mode": "overwrite"})
+        self.assertEqual(src.read_text(), "before")
+        self.assertEqual(self.admin(request + "/approve", {}, "bad")[0], 403)
+        self.assertEqual(self.admin(request + "/approve", {})[0], 200)
+        self.assertEqual(src.read_text(), "after")
+        self.assertEqual(self.admin(request + "/approve", {})[0], 404)
+        request = queue("move", {"src": str(src), "dst": str(dst)})
+        self.assertEqual(self.admin(request + "/reject", {})[0], 200)
+        self.assertFalse(dst.exists())
+        self.admin(path, {"shtab": True})
+        self.addCleanup(self.admin, path, {"shtab": False})
+        request = queue("shtab_new_task", {"title": "test", "executor": "GPT"})
+        self.assertEqual(self.admin(request + "/reject", {})[0], 200)
+        request = queue("trash", {"path": str(src)})
+        self.admin(path, {"enabled": False})
+        self.assertEqual(self.admin(request + "/approve", {})[0], 400)
+        self.assertTrue(src.exists())
+        self.assertEqual(self.admin("/approvals")[1]["pending"], [])
 
     def test_05_trash_and_move(self):
         ai = self.home / "AI"
@@ -162,8 +238,50 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.http(self.mp, f"/{g}/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"})[0], 404)
         self.assertEqual(self.admin("/agents/gemini/delete", {})[0], 200)
 
+    def test_owner_reply(self):
+        data = {"code": "AGI-TASK-3", "reply": "first", "status": "В роботі"}
+        self.assertEqual(self.admin("/task", data, "bad")[0], 403)
+        self.assertEqual(self.http(self.mp, "/admin/task", data)[0], 404)
+        self.assertEqual(self.admin("/task", data)[0], 200)
+        self.assertEqual(self.admin("/task", {"code": "3", "reply": "second"})[0], 200)
+        task = self.http(self.np, "/_dump", {}, {"Authorization": "Bearer " + (self.home / ".secrets" / "notion").read_text()})[1]["tasks"][2]["properties"]
+        self.assertEqual(task["Статус"]["status"]["name"], "В роботі")
+        result = task["Результат"]["rich_text"][0]["plain_text"]
+        self.assertLess(result.index("first"), result.index("second"))
+        self.assertEqual(self.admin("/task", dict(data, status="invalid"))[0], 400)
+
     def test_07_claude_without_shtab(self):
         self.assertNotIn("shtab_chat", self.tools("CL"))
+
+    def test_binary(self):
+        import base64
+        ai = self.home / "AI" / "sample.apk"
+        data = bytes(range(256)) * (5 * 4096)
+        payload = base64.b64encode(data).decode()
+        args = {"path": str(ai), "content": payload}
+        write, read = "write_file_base64", "read_file_base64"
+        self.assertFalse(self.tool("CL", write, args)[1])
+        got, offset = b"", 0
+        while True:
+            part = json.loads(self.tool("CL", read, {"path": str(ai), "offset": offset, "length": 1024 * 1024})[0])
+            self.assertLessEqual(part["length"], 1024 * 1024)
+            got += base64.b64decode(part["data"])
+            offset += part["length"]
+            if not part["more"]:
+                break
+        self.assertEqual(got, data)
+        self.assertEqual(json.loads(self.tool("CL", read, {"path": str(ai)})[0])["length"], 256 * 1024)
+        self.assertTrue(self.tool("CL", read, {"path": str(ai), "length": 2 * 1024 * 1024})[1])
+        self.assertTrue(self.tool("CL", write, args)[1])
+        self.assertTrue(self.tool("CL", write, dict(args, content="!!", mode="overwrite"))[1])
+        large = base64.b64encode(data + b"!").decode()
+        self.assertTrue(self.tool("CL", write, dict(args, content=large, mode="overwrite"))[1])
+        self.assertFalse(self.tool("CL", write, dict(args, content="AA==", mode="overwrite"))[1])
+        self.assertEqual(ai.read_bytes(), b"\0")
+        self.assertEqual(ai.with_name(ai.name + ".bak").read_bytes(), data)
+        self.assertTrue(self.tool("CL", write, {"path": "core.py", "content": "AA=="})[1])
+        self.assertTrue(self.tool("CL", read, {"path": str(self.home / ".secrets/notion")})[1])
+        self.assertNotIn(payload[:80], str(self.admin("/log")))
 
     def test_08_bad_admin_input(self):
         self.assertEqual(self.admin("/agents", {"name": "Bad Name"})[0], 400)
@@ -174,6 +292,25 @@ class BridgeTest(unittest.TestCase):
         st, r = self.admin("/log")
         self.assertTrue(any("**claude**" in l for l in r["lines"]))
         self.assertFalse(any("secret_TEST" in l for l in r["lines"]))
+
+
+    def test_panic(self):
+        self.admin("/agents", {"name": "second", "read": []})
+        self.addCleanup(self.admin, "/agents/second/delete", {})
+        self.addCleanup(self.admin, "/agents/claude", {"enabled": True})
+        tokens = ["CL", self.token_of("second")]
+        self.assertEqual(self.admin("/panic", {}, "bad")[0], 403)
+        self.assertEqual(self.http(self.mp, "/admin/panic", {})[0], 404)
+        for token in tokens:
+            self.assertIn("list_roots", self.tools(token))
+        self.assertEqual(self.admin("/panic", {}), (200, {"disabled": 2}))
+        self.assertEqual(self.admin("/panic", {})[1]["disabled"], 0)
+        for token in tokens:
+            self.assertEqual(self.http(self.mp, f"/{token}/mcp", {})[0], 404)
+        self.assertFalse(any(a["enabled"] for a in self.admin("/agents")[1]["agents"]))
+        self.assertIn("panic", self.admin("/log")[1]["lines"][0])
+        self.admin("/agents/claude", {"enabled": True})
+        self.assertIn("write_file", self.tools("CL"))
 
 
 if __name__ == "__main__":

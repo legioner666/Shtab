@@ -63,6 +63,7 @@ fun AccessScreen(bridge: Bridge, snack: SnackbarHostState) {
     var adding by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<AiAgent?>(null) }
     var confirm by remember { mutableStateOf<Confirm?>(null) }
+    var approvals by remember { mutableStateOf(false) }
     var showLog by remember { mutableStateOf(false) }
     var editUrl by remember { mutableStateOf(false) }
 
@@ -83,6 +84,28 @@ fun AccessScreen(bridge: Bridge, snack: SnackbarHostState) {
         Header("Доступи", "Хто з ШІ що бачить на цьому телефоні") {
             IconButton(onClick = { load() }) { Icon(Icons.Filled.Refresh, "Оновити", tint = Gold) }
         }
+        var stopping by remember { mutableStateOf(false) }
+        Button(
+            enabled = !stopping,
+            modifier = Modifier.fillMaxWidth().padding(12.dp, 6.dp).heightIn(min = 56.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB91C1C), contentColor = Color.White),
+            onClick = {
+                stopping = true
+                scope.launch {
+                    val message = try {
+                        val count = bridge.panic()
+                        agents = agents.map { it.copy(enabled = false) }
+                        "Доступ закрито для всіх. Вимкнено ШІ — $count"
+                    } catch (e: Exception) {
+                        e.message ?: "Не вдалося вимкнути ШІ"
+                    } finally {
+                        stopping = false
+                        load()
+                    }
+                    snack.showSnackbar(message)
+                }
+            },
+        ) { Text(if (stopping) "Вимикаю…" else "Вимкнути всіх", fontWeight = FontWeight.Bold) }
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Gold)
         error?.let {
             ErrorBox(it)
@@ -107,6 +130,9 @@ fun AccessScreen(bridge: Bridge, snack: SnackbarHostState) {
                                     fontSize = 12.sp, color = Warn, modifier = Modifier.padding(top = 4.dp),
                                 )
                                 Row {
+                                    TextButton(onClick = { approvals = true }) { Text("Підтвердження") }
+                                }
+                                Row {
                                     TextButton(onClick = { showLog = true }) { Text("Журнал дій") }
                                     TextButton(onClick = { editUrl = true }) { Text("Постійна адреса") }
                                 }
@@ -125,6 +151,11 @@ fun AccessScreen(bridge: Bridge, snack: SnackbarHostState) {
                         onCopy = {
                             clip.setText(AnnotatedString(a.url))
                             scope.launch { snack.showSnackbar("Посилання скопійовано. Вставляй лише в конектор ${a.author}.") }
+                        },
+                        onApproval = { on ->
+                            act("Режим підтвердження змінено") {
+                                bridge.update(a.name, org.json.JSONObject().put("approval", on))
+                            }
                         },
                         onEdit = { editing = a },
                         onNewToken = {
@@ -150,10 +181,10 @@ fun AccessScreen(bridge: Bridge, snack: SnackbarHostState) {
         }
     }
 
-    if (adding) AddAgentDialog(onDismiss = { adding = false }) { name, author, read, write, shtab ->
+    if (adding) AddAgentDialog(onDismiss = { adding = false }) { name, author, read, write, shtab, hours ->
         scope.launch {
             try {
-                val a = bridge.add(name, author, read, write, shtab)
+                val a = bridge.add(name, author, read, write, shtab, hours)
                 adding = false
                 if (a.url.isNotBlank()) clip.setText(AnnotatedString(a.url))
                 snack.showSnackbar(if (a.url.isNotBlank()) "${a.name} додано, посилання скопійовано" else "${a.name} додано. Запусти тунель, щоб отримати посилання")
@@ -183,6 +214,7 @@ fun AccessScreen(bridge: Bridge, snack: SnackbarHostState) {
             dismissButton = { TextButton(onClick = { confirm = null }) { Text("Скасувати") } },
         )
     }
+    if (approvals) ApprovalDialog(bridge) { approvals = false }
     if (showLog) LogDialog(bridge) { showLog = false }
     if (editUrl) PublicUrlDialog(status?.takeIf { it.fixedUrl }?.publicUrl ?: "", onDismiss = { editUrl = false }) { url ->
         editUrl = false
@@ -196,6 +228,7 @@ private fun AgentCard(
     onEnabled: (Boolean) -> Unit,
     onShtab: (Boolean) -> Unit,
     onCopy: () -> Unit,
+    onApproval: (Boolean) -> Unit,
     onEdit: () -> Unit,
     onNewToken: () -> Unit,
     onDelete: () -> Unit,
@@ -212,6 +245,7 @@ private fun AgentCard(
                 }
                 Switch(a.enabled, onEnabled, colors = SwitchDefaults.colors(checkedTrackColor = Gold, checkedThumbColor = Ink))
             }
+            if (a.expires.isNotBlank()) Text(expiryText(a.expires), color = Warn, fontSize = 12.sp)
             if (!a.enabled) Text("Вимкнено: посилання зараз не працює.", fontSize = 12.sp, color = Warn)
             Text(
                 "Читає: " + (a.read.map(::shortDir).joinToString(", ").ifBlank { "нічого" }),
@@ -228,6 +262,11 @@ private fun AgentCard(
                 Text("Задачі й «Розмова» Штабу", fontSize = 13.sp, modifier = Modifier.weight(1f))
                 Switch(a.shtab, onShtab, colors = SwitchDefaults.colors(checkedTrackColor = Gold, checkedThumbColor = Ink))
             }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Підтверджувати перезапис, переміщення, кошик і нові задачі",
+                    fontSize = 13.sp, modifier = Modifier.weight(1f))
+                Switch(a.approval, onApproval)
+            }
             Row(Modifier.horizontalScroll(rememberScrollState())) {
                 TextButton(onClick = onCopy, enabled = a.url.isNotBlank()) { Text("Копіювати посилання") }
                 TextButton(onClick = onEdit) { Text("Папки") }
@@ -240,7 +279,8 @@ private fun AgentCard(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AddAgentDialog(onDismiss: () -> Unit, onAdd: (String, String, List<String>, List<String>, Boolean) -> Unit) {
+private fun AddAgentDialog(onDismiss: () -> Unit, onAdd: (String, String, List<String>, List<String>, Boolean, Int) -> Unit) {
+    var hours by remember { mutableStateOf(0) }
     var preset by remember { mutableStateOf(PRESETS[1]) }
     var name by remember { mutableStateOf(PRESETS[1].name) }
     var author by remember { mutableStateOf(PRESETS[1].author) }
@@ -256,12 +296,19 @@ private fun AddAgentDialog(onDismiss: () -> Unit, onAdd: (String, String, List<S
                     PRESETS.forEach { p ->
                         FilterChip(preset == p, {
                             preset = p; name = p.name; author = p.author
-                            read = if (p.name.isBlank()) AI_DIR else "$AI_DIR/${p.name}"
+                            read = if (p.name.isBlank()) "" else "$AI_DIR/${p.name}"
+                            write = ""; shtab = false
                         }, { Text(p.label) }, Modifier.padding(end = 6.dp))
                     }
                 }
                 OutlinedTextField(
-                    name, { name = it.lowercase().trim() }, label = { Text("Ім'я (латиницею)") }, singleLine = true,
+                    name, {
+                        val next = it.lowercase().trim()
+                        if (read == "$AI_DIR/$name" || (name.isBlank() && read.isBlank())) {
+                            read = if (next.isBlank()) "" else "$AI_DIR/$next"
+                        }
+                        name = next
+                    }, label = { Text("Ім'я (латиницею)") }, singleLine = true,
                     modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
                 )
                 OutlinedTextField(
@@ -281,6 +328,12 @@ private fun AddAgentDialog(onDismiss: () -> Unit, onAdd: (String, String, List<S
                     Text("Задачі й «Розмова» Штабу", modifier = Modifier.weight(1f))
                     Switch(shtab, { shtab = it }, colors = SwitchDefaults.colors(checkedTrackColor = Gold, checkedThumbColor = Ink))
                 }
+                Text("Термін доступу", color = Gold)
+                FlowRow {
+                    listOf(0 to "Назавжди", 1 to "1 год", 24 to "24 год", 168 to "7 днів").forEach { (h, label) ->
+                        FilterChip(hours == h, { hours = h }, { Text(label) }, Modifier.padding(end = 6.dp))
+                    }
+                }
                 Text(
                     "Усе, що ШІ прочитає, потрапляє на сервери його компанії. Почни з окремої папки — розширити можна будь-коли. " +
                         "Папки всередині Download/AI, яких ще немає, міст створить сам.",
@@ -291,7 +344,7 @@ private fun AddAgentDialog(onDismiss: () -> Unit, onAdd: (String, String, List<S
         confirmButton = {
             Button(
                 enabled = name.isNotBlank(),
-                onClick = { onAdd(name, author.ifBlank { name }, splitDirs(read), splitDirs(write), shtab) },
+                onClick = { onAdd(name, author.ifBlank { name }, splitDirs(read), splitDirs(write), shtab, hours) },
                 colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink),
             ) { Text("Додати") }
         },
@@ -327,6 +380,53 @@ private fun FoldersDialog(a: AiAgent, onDismiss: () -> Unit, onSave: (List<Strin
             ) { Text("Зберегти") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Скасувати") } },
+    )
+}
+
+@Composable
+private fun ApprovalDialog(bridge: Bridge, close: () -> Unit) {
+    var rows by remember { mutableStateOf<List<org.json.JSONObject>>(emptyList()) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    fun reload(id: String? = null, yes: Boolean = false) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            error = null
+            try {
+                if (id != null) bridge.decide(id, yes)
+                rows = bridge.approvals()
+            } catch (e: Exception) {
+                rows = emptyList()
+                error = e.message ?: "Не вдалося отримати відповідь"
+            } finally { busy = false }
+        }
+    }
+    LaunchedEffect(Unit) { reload() }
+    AlertDialog(
+        onDismissRequest = close, title = { Text("Підтвердження") },
+        text = {
+            Column {
+                if (busy) LinearProgressIndicator()
+                error?.let { Text(it, color = Warn) }
+                if (!busy && error == null && rows.isEmpty()) Text("Запитів немає")
+                LazyColumn(Modifier.heightIn(max = 440.dp)) {
+                    items(rows, key = { it.getString("id") }) { row ->
+                        val id = row.getString("id")
+                        Text(row.getString("agent") + " · " + row.getString("tool"), color = Gold)
+                        Text(row.getString("root"), fontSize = 12.sp)
+                        Text(approvalArgs(row.getJSONObject("arguments")), fontSize = 13.sp)
+                        Row {
+                            TextButton({ reload(id, false) }, enabled = !busy) { Text("Відхилити") }
+                            Button({ reload(id, true) }, enabled = !busy) { Text("Схвалити") }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(close) { Text("Закрити") } },
+        dismissButton = { TextButton({ reload() }, enabled = !busy) { Text("Оновити") } },
     )
 }
 
@@ -428,3 +528,20 @@ private fun BridgePairing(bridge: Bridge, snack: SnackbarHostState, done: () -> 
         }
     }
 }
+
+/** Коротко для вікна підтверджень: шляхи й назви повністю, вміст файлу — лише розміром і початком. */
+fun approvalArgs(args: org.json.JSONObject): String = args.keys().asSequence().joinToString("\n") { k ->
+    val v = args.opt(k)?.toString() ?: ""
+    when {
+        k == "content" && v.length > 300 -> "$k: ${v.length} символів — «${v.take(300)}…»"
+        v.length > 500 -> "$k: ${v.take(500)}…"
+        else -> "$k: $v"
+    }
+}
+
+fun expiryText(expires: String): String = runCatching {
+    val end = java.time.OffsetDateTime.parse(expires)
+    val local = end.atZoneSameInstant(java.time.ZoneId.systemDefault())
+        .format(java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm"))
+    if (end.toInstant().isBefore(java.time.Instant.now())) "Термін минув $local — посилання не працює" else "Доступ до $local"
+}.getOrDefault("Доступ до $expires")
