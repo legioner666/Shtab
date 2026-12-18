@@ -63,7 +63,7 @@ DENY_DIRS = {".ssh", ".gnupg", ".config", ".termux", ".git", ".secrets", "__pyca
 DENY_NAMES = {".pocket_mcp_token", ".pocket_mcp_agents.json", ".pocket_mcp_admin", "pocket_mcp_log.md", ".env",
               ".netrc", ".bash_history", ".python_history", "id_rsa", "id_ed25519"}
 DENY_SUFFIX = (".key", ".pem", ".p12", ".keystore", ".jks")
-DENY_WORDS = ("token", "secret", "password", "credential")
+DENY_WORDS = (".pocket_mcp_limits", "token", "secret", "password", "credential")
 
 _log_lock = threading.Lock()
 _conf_lock = threading.RLock()
@@ -126,6 +126,7 @@ def _paths(lst):
 class Agent:
     def __init__(self, name, d):
         self.name = name
+        self.hourly_limit = d.get("hourly_limit", 60)
         self.author = d.get("author") or default_author(name)
         self.shtab = bool(d.get("shtab"))
         self.write = _paths(d.get("write", []))
@@ -560,6 +561,30 @@ def tools_for(ag):
             if t[3] == R or (t[3] == W and ag.write) or (t[3] == S and ag.shtab)}
 
 
+def validate_limit(value):
+    if type(value) is not int or not 1 <= value <= 10000:
+        raise ValueError("hourly_limit має бути цілим числом від 1 до 10000")
+    return value
+
+
+def reserve_action(ag):
+    # Count attempts before dispatch so parallel requests cannot overspend.
+    db = sqlite3.connect(HOME / ".pocket_mcp_limits.sqlite")
+    try:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS actions(agent TEXT, at REAL)")
+            db.execute("CREATE INDEX IF NOT EXISTS by_agent ON actions(agent, at)")
+            now = time.time()
+            db.execute("DELETE FROM actions WHERE at <= ?", (now - 3600,))
+            used = db.execute("SELECT COUNT(*) FROM actions WHERE agent=?", (ag.name,)).fetchone()[0]
+            if used >= validate_limit(ag.hourly_limit):
+                raise ValueError("hourly action limit reached")
+            db.execute("INSERT INTO actions VALUES (?, ?)", (ag.name, now))
+    finally:
+        db.close()
+
+
 # ---------------- MCP / JSON-RPC ----------------
 def handle_rpc(ag, msg):
     mid, method, params = msg.get("id"), msg.get("method", ""), msg.get("params") or {}
@@ -585,6 +610,8 @@ def handle_rpc(ag, msg):
         if name not in tools:
             return err(-32602, f"unknown tool {name}")
         try:
+            if tools[name][3] == W or name in ("shtab_new_task", "shtab_update_task", "shtab_say"):
+                reserve_action(ag)
             text, ok = tools[name][0](ag, **args), True
         except TypeError as e:
             text, ok = f"Error: bad arguments ({e})", False
@@ -672,7 +699,7 @@ def _ensure_dirs(dirs):
 
 def agent_json(conf, n, a):
     pub = public_url(conf)
-    return {"name": n, "author": a["author"], "enabled": a["enabled"], "shtab": a["shtab"],
+    return {"hourly_limit": a.get("hourly_limit", 60), "name": n, "author": a["author"], "enabled": a["enabled"], "shtab": a["shtab"],
             "read": a["read"], "write": a["write"], "url": f"{pub}/{a['token']}/mcp" if pub else ""}
 
 
@@ -713,6 +740,7 @@ def admin(method, path, body):
             agents[name] = {"token": secrets.token_urlsafe(24), "read": _clean_dirs(b.get("read", [AI_DIR])),
                             "write": _clean_dirs(b.get("write", [])), "shtab": bool(b.get("shtab", False)),
                             "enabled": True, "author": str(b.get("author") or default_author(name)).strip()[:40]}
+            agents[name]["hourly_limit"] = validate_limit(b.get("hourly_limit", 60))
             _ensure_dirs(agents[name]["read"] + agents[name]["write"])
             save_conf(conf)
             return agent_json(conf, name, agents[name])
@@ -727,6 +755,8 @@ def admin(method, path, body):
                     if k in b:
                         a[k] = _clean_dirs(b[k])
                         _ensure_dirs(a[k])
+                if "hourly_limit" in b:
+                    a["hourly_limit"] = validate_limit(b["hourly_limit"])
                 for k in ("shtab", "enabled"):
                     if k in b:
                         a[k] = bool(b[k])
