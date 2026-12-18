@@ -124,6 +124,21 @@ class BridgeTest(unittest.TestCase):
         st, _ = self.http(self.mp, "/admin/status", headers={"X-Admin-Token": self.code})
         self.assertEqual(st, 404)
 
+    def test_limit(self):
+        path = "/agents/limited"
+        self.admin("/agents", {"name": "limited", "hourly_limit": 1, "read": [],
+                               "write": [str(self.home / "AI")], "shtab": True})
+        self.addCleanup(self.admin, path + "/delete", {})
+        token = self.token_of("limited")
+        self.assertEqual(self.admin(path, {"hourly_limit": True})[0], 400)
+        self.assertFalse(self.tool(token, "write_file", {"path": "one", "content": "ok"})[1])
+        self.assertIn("hourly action limit", self.tool(token, "shtab_new_task", {"title": "X", "executor": "GPT"})[0])
+        self.assertIn("ERROR", self.admin("/log")[1]["lines"][0])
+        self.assertEqual(self.tool(token, "read_file", {"path": "one"})[0], "ok")
+        self.assertTrue(self.tool(token, "trash", {"path": "one"})[1])
+        self.admin(path, {"hourly_limit": 2})
+        self.assertFalse(self.tool(token, "trash", {"path": "one"})[1])
+
     def test_03_read_write_limits(self):
         self.assertIn("core", self.tool("CL", "read_file", {"path": "core.py"})[0])
         out, err = self.tool("CL", "write_file", {"path": "core.py", "content": "x"})

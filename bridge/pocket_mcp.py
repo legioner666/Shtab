@@ -65,7 +65,7 @@ DENY_DIRS = {".ssh", ".gnupg", ".config", ".termux", ".git", ".secrets", "__pyca
 DENY_NAMES = {".pocket_mcp_token", ".pocket_mcp_agents.json", ".pocket_mcp_admin", "pocket_mcp_log.md", ".env",
               ".netrc", ".bash_history", ".python_history", "id_rsa", "id_ed25519"}
 DENY_SUFFIX = (".key", ".pem", ".p12", ".keystore", ".jks")
-DENY_WORDS = ("token", "secret", "password", "credential")
+DENY_WORDS = (".pocket_mcp_limits", "token", "secret", "password", "credential")
 
 _log_lock = threading.Lock()
 _conf_lock = threading.RLock()
@@ -99,6 +99,7 @@ def load_conf():
         a.setdefault("author", default_author(n))
         a.setdefault("read", [])
         a.setdefault("write", [])
+        a.setdefault("hourly_limit", 60)
     return conf
 
 
@@ -150,6 +151,7 @@ class Agent:
     def __init__(self, name, d):
         self.expires = d.get("expires")
         self.name = name
+        self.hourly_limit = d.get("hourly_limit", 60)
         self.author = d.get("author") or default_author(name)
         self.shtab = bool(d.get("shtab"))
         self.write = _paths(d.get("write", []))
@@ -584,6 +586,30 @@ def tools_for(ag):
             if t[3] == R or (t[3] == W and ag.write) or (t[3] == S and ag.shtab)}
 
 
+def validate_limit(value):
+    if type(value) is not int or not 1 <= value <= 10000:
+        raise ValueError("hourly_limit має бути цілим числом від 1 до 10000")
+    return value
+
+
+def reserve_action(ag):
+    # Count attempts before dispatch so parallel requests cannot overspend.
+    db = sqlite3.connect(HOME / ".pocket_mcp_limits.sqlite")
+    try:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS actions(agent TEXT, at REAL)")
+            db.execute("CREATE INDEX IF NOT EXISTS by_agent ON actions(agent, at)")
+            now = time.time()
+            db.execute("DELETE FROM actions WHERE at <= ?", (now - 3600,))
+            used = db.execute("SELECT COUNT(*) FROM actions WHERE agent=?", (ag.name,)).fetchone()[0]
+            if used >= validate_limit(ag.hourly_limit):
+                raise ValueError("hourly action limit reached")
+            db.execute("INSERT INTO actions VALUES (?, ?)", (ag.name, now))
+    finally:
+        db.close()
+
+
 # ---------------- MCP / JSON-RPC ----------------
 def handle_rpc(ag, msg):
     mid, method, params = msg.get("id"), msg.get("method", ""), msg.get("params") or {}
@@ -610,6 +636,14 @@ def handle_rpc(ag, msg):
         name, args = params.get("name"), params.get("arguments") or {}
         if name not in tools:
             return err(-32602, f"unknown tool {name}")
+        if tools[name][3] == W or name in ("shtab_new_task", "shtab_update_task", "shtab_say"):
+            try:
+                reserve_action(ag)
+            except (ValueError, sqlite3.Error) as exc:
+                reason = str(exc) if isinstance(exc, ValueError) else "action counter unavailable"
+                log(ag.name, name, {}, False, reason)
+                return {"jsonrpc": "2.0", "id": mid, "result": {
+                    "content": [{"type": "text", "text": "Error: " + reason}], "isError": True}}
         try:
             text, ok = tools[name][0](ag, **args), True
         except TypeError as e:
@@ -811,6 +845,7 @@ def admin(method, path, body):
             agents[name] = {"token": secrets.token_urlsafe(24), "read": _clean_dirs(b.get("read", [f"{AI_DIR}/{name}"])),
                             "write": _clean_dirs(b.get("write", [])), "shtab": bool(b.get("shtab", False)),
                             "enabled": True, "author": str(b.get("author") or default_author(name)).strip()[:40]}
+            agents[name]["hourly_limit"] = validate_limit(b.get("hourly_limit", 60))
             _ensure_dirs(agents[name]["read"] + agents[name]["write"])
             agents[name]["expires"] = b.get("expires")
             save_conf(conf)
@@ -832,6 +867,8 @@ def admin(method, path, body):
                 for k in ("shtab", "enabled"):
                     if k in b:
                         a[k] = bool(b[k])
+                if "hourly_limit" in b:
+                    a["hourly_limit"] = validate_limit(b["hourly_limit"])
                 if str(b.get("author", "")).strip():
                     a["author"] = str(b["author"]).strip()[:40]
                 save_conf(conf)
