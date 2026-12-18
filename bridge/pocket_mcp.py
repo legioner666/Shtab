@@ -23,6 +23,7 @@ Commands:
 Env: POCKET_PORT (8765), POCKET_ADMIN_PORT (8766)
 """
 import json
+import base64
 import os
 import re
 import secrets
@@ -48,6 +49,8 @@ PORT = int(os.environ.get("POCKET_PORT", "8765"))
 ADMIN_PORT = int(os.environ.get("POCKET_ADMIN_PORT", "8766"))
 AI_DIR = "/storage/emulated/0/Download/AI"
 MAX_ROWS, MAX_BYTES, MAX_WRITE = 200, 200_000, 2_000_000
+MAX_BINARY = 5 * 1024 * 1024
+MAX_ENCODED = 4 * ((MAX_BINARY + 2) // 3)
 PROTOCOL = "2025-06-18"
 
 # Notion databases of «Штаб»
@@ -292,6 +295,46 @@ def t_write_file(ag, path, content, mode="create"):
     return f"{mode}: {p} ({len(data)} B)"
 
 
+def t_read_file_base64(ag, path):
+    p = readable(ag, path)
+    if not p.is_file():
+        raise ValueError("regular file required")
+    with p.open("rb") as stream:
+        data = stream.read(MAX_BINARY + 1)
+    if len(data) > MAX_BINARY:
+        raise ValueError("file exceeds 5 MiB")
+    return base64.b64encode(data).decode("ascii")
+
+
+def t_write_file_base64(ag, path, content, mode="create"):
+    p = writable(ag, path)
+    if mode not in ("create", "overwrite"):
+        raise ValueError("mode must be create or overwrite")
+    if not isinstance(content, str) or len(content) > MAX_ENCODED:
+        raise ValueError("invalid or oversized base64")
+    data = base64.b64decode(content, validate=True)
+    if len(data) > MAX_BINARY:
+        raise ValueError("content exceeds 5 MiB")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if mode == "overwrite" and p.exists():
+        if not p.is_file():
+            raise ValueError("regular file required")
+        backup = p.with_name(p.name + ".bak")
+        if backup.exists():
+            backup = p.with_name(p.name + "." + secrets.token_hex(6) + ".bak")
+        writable(ag, str(backup))
+        with p.open("rb") as src, backup.open("xb") as dest:
+            shutil.copyfileobj(src, dest)
+        scratch = p.with_name(p.name + "." + secrets.token_hex(12) + ".tmp")
+        with scratch.open("xb") as stream:
+            stream.write(data)
+        scratch.replace(p)
+        return f"overwritten {p} (previous version saved as {backup.name})"
+    with p.open("xb") as stream:
+        stream.write(data)
+    return f"created {p} ({len(data)} B)"
+
+
 def t_make_dir(ag, path):
     p = writable(ag, path)
     p.mkdir(parents=True, exist_ok=True)
@@ -534,6 +577,11 @@ TOOLS = {
                    "overwrite (saves old version as .bak), append.",
                    _s({"path": STR, "content": STR, "mode": EN(["create", "overwrite", "append"])},
                       ["path", "content"]), W),
+    "read_file_base64": (t_read_file_base64, "Read up to 5 MiB as standard Base64.",
+                         _s({"path": STR}, ["path"]), R),
+    "write_file_base64": (t_write_file_base64, "Write standard Base64 (5 MiB decoded); overwrite keeps a backup.",
+                          _s({"path": STR, "content": STR, "mode": EN(["create", "overwrite"])},
+                             ["path", "content"]), W),
     "make_dir": (t_make_dir, "Create a folder inside a [write] folder.", _s({"path": STR}, ["path"]), W),
     "move": (t_move, "Move or rename a file/folder inside [write] folders. If dst is an existing folder, moves into it. "
              "Never overwrites.", _s({"src": STR, "dst": STR}, ["src", "dst"]), W),
@@ -612,12 +660,14 @@ class Base(BaseHTTPRequestHandler):
 
     def _body(self):
         n = int(self.headers.get("Content-Length", "0"))
-        if n > 1_000_000:
+        if not 0 <= n <= getattr(self, "body_limit", 1_000_000):
             raise ValueError("too large")
         return json.loads(self.rfile.read(n) or b"null")
 
 
 class MCP(Base):
+    body_limit = MAX_ENCODED + 65536
+
     def _agent(self):
         return current()[1].get(self.path.split("?")[0])
 
