@@ -37,12 +37,13 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "6.0"
+VERSION = "6.1"
 HOME = Path("~").expanduser()
 CONF = HOME / ".pocket_mcp_agents.json"
 ADMIN_FILE = HOME / ".pocket_mcp_admin"
 LOG = HOME / "pocket_mcp_log.md"
 TUNNEL_LOG = HOME / "mcp_logs" / "tunnel.log"
+REQ_LOG = HOME / "mcp_logs" / "requests.log"
 NOTION_KEY = HOME / ".secrets" / "notion"
 PORT = int(os.environ.get("POCKET_PORT", "8765"))
 ADMIN_PORT = int(os.environ.get("POCKET_ADMIN_PORT", "8766"))
@@ -598,33 +599,82 @@ def handle_rpc(ag, msg):
 
 
 class Base(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    extra_headers = {}
+
     def log_message(self, fmt, *args):
         pass
 
     def _send(self, code, body=None):
         self.send_response(code)
-        data = b"" if body is None else json.dumps(body, ensure_ascii=False).encode()
+        data = b"" if body is None or self.command == "HEAD" else json.dumps(body, ensure_ascii=False).encode()
         if body is not None:
             self.send_header("Content-Type", "application/json; charset=utf-8")
+        for k, v in self.extra_headers.items():
+            self.send_header(k, v)
+        if self.command == "POST" and not getattr(self, "_consumed", False):
+            # body not read (rejected early): close, so leftover bytes can't break the next request
+            self.send_header("Connection", "close")
+            self.close_connection = True
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+        self._req_log(code)
+
+    def _req_log(self, code):
+        pass
 
     def _body(self):
-        n = int(self.headers.get("Content-Length", "0"))
-        if n > 1_000_000:
-            raise ValueError("too large")
-        return json.loads(self.rfile.read(n) or b"null")
+        self._consumed = True
+        if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+            raw = b""
+            while True:
+                size = int(self.rfile.readline().split(b";")[0].strip() or b"0", 16)
+                if size == 0:
+                    self.rfile.readline()
+                    break
+                raw += self.rfile.read(size)
+                self.rfile.readline()
+                if len(raw) > 1_000_000:
+                    raise ValueError("too large")
+        else:
+            n = int(self.headers.get("Content-Length", "0") or 0)
+            if n > 1_000_000:
+                raise ValueError("too large")
+            raw = self.rfile.read(n)
+        return json.loads(raw or b"null")
+
+
+def _mask(path):
+    """Hide tokens in the request log: /AbC...xyz/mcp -> /AbC…/mcp"""
+    return re.sub(r"/([A-Za-z0-9_-]{4})[A-Za-z0-9_-]{8,}/", r"/\1…/", path)
 
 
 class MCP(Base):
     def _agent(self):
-        return current()[1].get(self.path.split("?")[0])
+        return current()[1].get(self.path.split("?")[0].rstrip("/") or "/")
+
+    def _req_log(self, code):
+        try:
+            REQ_LOG.parent.mkdir(exist_ok=True)
+            if REQ_LOG.exists() and REQ_LOG.stat().st_size > 500_000:
+                REQ_LOG.replace(REQ_LOG.with_suffix(".old"))
+            with open(REQ_LOG, "a") as f:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {self.command} {_mask(self.path)} → {code} "
+                        f"ua={self.headers.get('User-Agent', '-')[:60]!r} accept={self.headers.get('Accept', '-')[:60]!r} "
+                        f"te={self.headers.get('Transfer-Encoding', '-')} len={self.headers.get('Content-Length', '-')}\n")
+        except Exception:
+            pass
 
     def do_GET(self):
         self._send(405 if self._agent() else 404)
 
     do_DELETE = do_GET
+    do_HEAD = do_GET
+
+    def do_OPTIONS(self):
+        self.extra_headers = {"Allow": "POST, OPTIONS"}
+        self._send(204 if self._agent() else 404)
 
     def do_POST(self):
         ag = self._agent()
@@ -639,6 +689,8 @@ class MCP(Base):
             return self._send(200, out) if out else self._send(202)
         if not isinstance(msg, dict):
             return self._send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid"}})
+        if msg.get("method") == "initialize":
+            self.extra_headers = {"Mcp-Session-Id": secrets.token_hex(16)}
         r = handle_rpc(ag, msg)
         return self._send(200, r) if r is not None else self._send(202)
 
