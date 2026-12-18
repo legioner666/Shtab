@@ -72,6 +72,13 @@ class Bridge(context: Context) {
             }
         }
 
+    suspend fun editTask(task: Task, status: String, reply: String) {
+        val body = JSONObject().put("code", task.code.ifBlank { task.id })
+            .put("status", status).put("reply", reply)
+        if (task.id.replace("-", "").matches(Regex("[a-fA-F0-9]{32}"))) body.put("page", task.id)
+        if (!call("/admin/task", "POST", body).getBoolean("saved")) throw HubException("Не збережено")
+    }
+
     private fun list(a: JSONArray?): List<String> =
         if (a == null) emptyList() else (0 until a.length()).map { a.optString(it) }
 

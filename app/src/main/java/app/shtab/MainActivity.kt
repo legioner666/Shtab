@@ -313,7 +313,7 @@ fun TasksScreen(hub: Hub, snack: SnackbarHostState) {
             }
         }
     }
-    opened?.let { t -> TaskDialog(hub, t) { opened = null } }
+    opened?.let { t -> TaskDialog(hub, t) { opened = null; load() } }
 }
 
 @Composable
@@ -345,11 +345,17 @@ fun TaskCard(t: Task, onClick: () -> Unit) {
 @Composable
 fun TaskDialog(hub: Hub, t: Task, onDismiss: () -> Unit) {
     val ctx = LocalContext.current
+    val bridge = remember { Bridge(ctx) }
+    val scope = rememberCoroutineScope()
+    var saving by remember { mutableStateOf(false) }
+    var reply by rememberSaveable(t.id) { mutableStateOf("") }
+    var status by remember(t.id) { mutableStateOf("") }
     var full by remember { mutableStateOf(t) }
     var error by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(t.id) { error = try { full = hub.task(t.id); null } catch (e: Exception) { e.message } }
+    var ready by remember { mutableStateOf(false) }
+    LaunchedEffect(t.id) { error = try { full = hub.task(t.id); ready = true; null } catch (e: Exception) { e.message } }
     AlertDialog(
-        onDismissRequest = onDismiss, containerColor = Panel,
+        onDismissRequest = { if (!saving) onDismiss() }, containerColor = Panel,
         title = { Text(full.title) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
@@ -362,10 +368,37 @@ fun TaskDialog(hub: Hub, t: Task, onDismiss: () -> Unit) {
                     Text("Опис", color = Gold, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 12.dp))
                     Text(full.body)
                 }
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    listOf("Нове", "В роботі", "Потрібен власник", "Готово").forEach { value ->
+                        FilterChip(status.ifBlank { full.status } == value,
+                            { status = if (value == full.status) "" else value },
+                            { Text(value) }, Modifier.padding(end = 4.dp), enabled = ready && !saving)
+                    }
+                }
+                OutlinedTextField(reply, { reply = it }, enabled = ready && !saving,
+                    label = { Text("Дописати відповідь або результат") })
+                if (bridge.code.isBlank()) Text("Спочатку підключи міст у «Доступах»", color = Gold)
                 error?.let { Text(it, color = Color(0xFFF07070), modifier = Modifier.padding(top = 8.dp)) }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Закрити") } },
+        confirmButton = {
+            Row {
+                TextButton(onDismiss, enabled = !saving) { Text("Закрити") }
+                Button(enabled = ready && !saving && bridge.code.isNotBlank() && (reply.isNotBlank() || status.isNotBlank()),
+                    onClick = {
+                        saving = true
+                        scope.launch {
+                            try {
+                                bridge.editTask(full.copy(code = full.code.ifBlank { t.code }), status, reply)
+                                onDismiss()
+                            } catch (e: Exception) {
+                                error = e.message
+                                saving = false
+                            }
+                        }
+                    }) { Text(if (saving) "Зберігаю…" else "Зберегти") }
+            }
+        },
         dismissButton = {
             if (full.url.startsWith("http")) TextButton(onClick = {
                 ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(full.url)))

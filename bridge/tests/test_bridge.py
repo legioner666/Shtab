@@ -238,6 +238,18 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.http(self.mp, f"/{g}/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"})[0], 404)
         self.assertEqual(self.admin("/agents/gemini/delete", {})[0], 200)
 
+    def test_owner_reply(self):
+        data = {"code": "AGI-TASK-3", "reply": "first", "status": "В роботі"}
+        self.assertEqual(self.admin("/task", data, "bad")[0], 403)
+        self.assertEqual(self.http(self.mp, "/admin/task", data)[0], 404)
+        self.assertEqual(self.admin("/task", data)[0], 200)
+        self.assertEqual(self.admin("/task", {"code": "3", "reply": "second"})[0], 200)
+        task = self.http(self.np, "/_dump", {}, {"Authorization": "Bearer " + (self.home / ".secrets" / "notion").read_text()})[1]["tasks"][2]["properties"]
+        self.assertEqual(task["Статус"]["status"]["name"], "В роботі")
+        result = task["Результат"]["rich_text"][0]["plain_text"]
+        self.assertLess(result.index("first"), result.index("second"))
+        self.assertEqual(self.admin("/task", dict(data, status="invalid"))[0], 400)
+
     def test_07_claude_without_shtab(self):
         self.assertNotIn("shtab_chat", self.tools("CL"))
 
