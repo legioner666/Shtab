@@ -177,7 +177,7 @@ def log(agent, tool, args, ok, note=""):
     short = {}
     for k, v in args.items():
         s = str(v)
-        short[k] = f"<{len(s)} chars>" if k in ("content", "text", "details", "result") else (s if len(s) < 120 else s[:117] + "...")
+        short[k] = f"<{len(s)} chars>" if k in ("query", "content", "text", "details", "result") else (s if len(s) < 120 else s[:117] + "...")
     line = (f"- {time.strftime('%Y-%m-%d %H:%M:%S')} **{agent}** {tool} {json.dumps(short, ensure_ascii=False)} → "
             f"{'ok' if ok else 'ERROR ' + note[:200]}\n")
     with _log_lock:
@@ -253,6 +253,36 @@ def t_list_files(ag, path="."):
 
 def t_read_file(ag, path):
     return readable(ag, path).read_bytes()[:MAX_BYTES].decode("utf-8", errors="replace")
+
+
+def t_search_files(ag, query, path="."):
+    if not isinstance(query, str) or not query.strip() or len(query) > 1024:
+        raise ValueError("query must contain 1–1024 characters")
+    base = readable(ag, path)
+    files = [base] if base.is_file() else _walk(base, 20000)
+    matches = []
+    for candidate in files:
+        try:
+            if candidate.is_symlink() or any(x.name.startswith(".") or _denied(x)
+                                            for x in candidate.parents if x != base and base in x.parents):
+                continue
+            p = readable(ag, str(candidate))
+            if p.name.startswith(".") or not p.is_file() or p.stat().st_size > MAX_WRITE:
+                continue
+            with p.open("rb") as stream:
+                raw = stream.read(MAX_WRITE + 1)
+            if len(raw) > MAX_WRITE or b"\0" in raw:
+                continue
+            lines = raw.decode("utf-8").splitlines()
+        except (OSError, ValueError, RuntimeError):
+            continue
+        for number, line in enumerate(lines, 1):
+            pos = line.find(query)
+            if pos >= 0:
+                matches.append(f"{_show(ag, p)}:{number}:{line[max(0, pos-80):pos+240]}")
+                if len(matches) == MAX_ROWS:
+                    return "\n".join(matches)
+    return "\n".join(matches) or "(no matches)"
 
 
 def t_list_dbs(ag):
@@ -552,6 +582,9 @@ TOOLS = {
     "list_files": (t_list_files, "List files (size, modified time) in an allowed folder. Relative paths start from the "
                    "default folder; absolute paths also work.", _s({"path": STR}, []), R),
     "read_file": (t_read_file, "Read a text file in an allowed folder (first 200 KB).", _s({"path": STR}, ["path"]), R),
+    "search_files": (t_search_files, "Find literal text in UTF-8 files up to 2 MB. Max 200 matching lines in "
+                     "20,000 files. Default path is the first allowed folder.",
+                     _s({"query": STR, "path": STR}, ["query"]), R),
     "list_dbs": (t_list_dbs, "List SQLite databases in your allowed folders.", _s({}, []), R),
     "db_schema": (t_db_schema, "Show CREATE statements of a SQLite database.", _s({"db": STR}, ["db"]), R),
     "db_query": (t_db_query, "Run a read-only SQL query (SELECT/WITH) on a SQLite database, max 200 rows.",
