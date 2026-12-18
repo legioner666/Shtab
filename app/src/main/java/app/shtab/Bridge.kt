@@ -125,6 +125,11 @@ class Bridge(context: Context) {
 
     suspend fun log(): List<String> = list(call("/admin/log").optJSONArray("lines"))
 
+    suspend fun pendingIds(): List<String> {
+        val arr = call("/admin/approvals").getJSONArray("pending")
+        return (0 until arr.length()).map { arr.getJSONObject(it).getString("id") }
+    }
+
     suspend fun setPublicUrl(url: String): String =
         call("/admin/public_url", "POST", JSONObject().put("url", url)).optString("public_url")
 }
