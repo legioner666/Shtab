@@ -176,5 +176,21 @@ class BridgeTest(unittest.TestCase):
         self.assertFalse(any("secret_TEST" in l for l in r["lines"]))
 
 
+    def test_search_files(self):
+        root = self.home / "pocket-agi" / "search"
+        root.mkdir()
+        (root / "a.md").write_text("рядок\n" + "needle\n" * 210)
+        (root / "0.key").write_text("needle")
+        (root / "1.bin").write_bytes(b"needle\0")
+        (root / "2").symlink_to(self.home / ".secrets" / "notion")
+        (root / "3").symlink_to(root / "0.key")
+        out, err = self.tool("CL", "search_files", {"query": "needle", "path": "search"})
+        self.assertFalse(err)
+        self.assertEqual(len(out.splitlines()), 200)
+        self.assertEqual(out.splitlines()[0], "search/a.md:2:needle")
+        self.assertEqual(self.tool("CL", "search_files", {"query": "TEST"})[0], "(no matches)")
+        self.assertTrue(self.tool("CL", "search_files", {"query": "x", "path": ".."})[1])
+        self.assertTrue(self.tool("CL", "search_files", {"query": ""})[1])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
