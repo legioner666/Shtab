@@ -29,6 +29,7 @@ data class OwnerAsk(
     val question: String, val reason: String, val recommendation: String, val options: List<String>,
     val priority: String, val taskId: String, val status: String, val snoozeUntil: Double,
     val answer: String, val note: String, val createdAt: Double, val answeredAt: Double,
+    val fetchedAt: Double = 0.0,
 )
 
 data class InboxCounts(val open: Int, val snoozed: Int, val resolved: Int, val approvals: Int)
@@ -141,6 +142,7 @@ class Bridge(context: Context) {
         answer = o.optString("answer").let { if (it == "null") "" else it },
         note = o.optString("note").let { if (it == "null") "" else it },
         createdAt = o.optDouble("created_at", 0.0), answeredAt = o.optDouble("answered_at", 0.0).let { if (it.isNaN()) 0.0 else it },
+        fetchedAt = o.optDouble("fetched_at", 0.0).let { if (it.isNaN()) 0.0 else it },
     )
 
     suspend fun inbox(): Pair<List<OwnerAsk>, InboxCounts> {

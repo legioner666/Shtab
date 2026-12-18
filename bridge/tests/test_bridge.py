@@ -437,6 +437,116 @@ class BridgeTest(unittest.TestCase):
         self.assertNotIn("pocket_mcp_owner", self.tool(t, "list_dbs")[0])
         self.assertIn("(no matches)", self.tool(t, "search_files", {"query": "секретне"})[0])
 
+    # --- рецензія Астри для A4 ---
+    def test_a4r_name_reuse_gets_no_old_answers(self):
+        self.admin("/agents", {"name": "reuse", "read": [], "shtab": True})
+        t1 = self.token_of("reuse")
+        key = self._ask_id(self.tool(t1, "shtab_ask_owner", {"question": "старе"})[0])
+        self.admin(f"/asks/{key}/answer", {"answer": "так"})
+        # ротація ключа: той самий ШІ, відповіді лишаються
+        self.admin("/agents/reuse/token", {})
+        t2 = self.token_of("reuse")
+        self.assertEqual([a["id"] for a in json.loads(self.tool(t2, "shtab_owner_answers")[0])["answers"]], [key])
+        # видалити і створити знову з тим самим ім'ям: це вже інший ШІ
+        self.admin("/agents/reuse/delete", {})
+        self.admin("/agents", {"name": "reuse", "read": [], "shtab": True})
+        self.addCleanup(self.admin, "/agents/reuse/delete", {})
+        t3 = self.token_of("reuse")
+        got = json.loads(self.tool(t3, "shtab_owner_answers", {"include_received": True})[0])
+        self.assertEqual(got["answers"], [])
+        self.assertEqual(got["still_waiting"], 0)
+        self.assertTrue(self.tool(t3, "shtab_ack_answer", {"id": key})[1])
+        self.assertEqual(self._ask(key)["status"], "answered")  # власник бачить, ШІ — ні
+
+    def test_a4r_sqlite_uri_cannot_escape(self):
+        import sqlite3
+        ai = self.home / "AI"
+        outside = self.home / "outside.db"
+        c = sqlite3.connect(outside); c.execute("create table leak(x)"); c.execute("insert into leak values ('LEAK')")
+        c.commit(); c.close()
+        for name in ("%2E%2E/outside.db", "x/%2e%2e/%2e%2e/outside.db", "outside.db?mode=rw"):
+            for tool, args in (("db_query", {"sql": "select x from leak"}), ("db_schema", {})):
+                out, err = self.tool("CL", tool, dict(args, db=str(ai / name)))
+                self.assertTrue(err, (name, tool, out))
+                self.assertNotIn("LEAK", out)
+                self.assertNotIn("leak", out)
+        # нешкідлива база зі спецсимволами в імені всередині дозволеної папки працює
+        odd = ai / "we?ird#50%.db"
+        c = sqlite3.connect(odd); c.execute("create table ok(y)"); c.execute("insert into ok values (7)"); c.commit(); c.close()
+        self.assertIn("[[7]]", self.tool("CL", "db_query", {"db": str(odd), "sql": "select y from ok"})[0])
+        self.assertIn("CREATE TABLE ok", self.tool("CL", "db_schema", {"db": str(odd)})[0])
+
+    def test_a4r_log_has_no_raw_fields(self):
+        self._ask_setup()
+        marks = {f: f"MARK{f.upper()}{i}" for i, f in enumerate(
+            ("question", "title", "reason", "recommendation", "dedup_key", "task_id"))}
+        args = dict(marks, options=["MARKOPTION"])
+        key = self._ask_id(self.tool("CL", "shtab_ask_owner", args)[0])
+        self.tool("CL", "shtab_ask_owner", dict(args, type="MARKBADTYPE"))  # невдалий виклик
+        self.tool("CL", "shtab_ack_answer", {"id": "MARKBADID"})  # невдалий виклик
+        self.admin(f"/asks/{key}/answer", {"answer": "MARKANSWER"})
+        self.tool("CL", "shtab_owner_answers")
+        self.tool("CL", "shtab_ack_answer", {"id": key, "done": True, "note": "MARKNOTE"})
+        log = "\n".join(self.admin("/log")[1]["lines"]) + (self.home / "pocket_mcp_log.md").read_text()
+        self.assertNotIn("MARK", log)
+
+    def test_a4r_answer_locked_after_read(self):
+        self._ask_setup()
+        key = self._ask_id(self.tool("CL", "shtab_ask_owner", {"question": "версія?"})[0])
+        self.admin(f"/asks/{key}/answer", {"answer": "перша"})
+        self.assertTrue(self.tool("CL", "shtab_ack_answer", {"id": key})[1])  # не читав — не може підтвердити
+        self.assertEqual(self.admin(f"/asks/{key}/answer", {"answer": "друга"})[0], 200)  # ще не прочитано: можна змінити
+        got = json.loads(self.tool("CL", "shtab_owner_answers")[0])["answers"]
+        self.assertEqual([g["answer"] for g in got if g["id"] == key], ["друга"])
+        self.assertEqual(self.admin(f"/asks/{key}/answer", {"answer": "третя"})[0], 400)  # прочитано: заблоковано
+        self.assertFalse(self.tool("CL", "shtab_ack_answer", {"id": key})[1])
+        self.assertEqual(self._ask(key)["answer"], "друга")
+
+    def test_a4r_old_active_question_survives_long_history(self):
+        import sqlite3
+        self._ask_setup()
+        key = self._ask_id(self.tool("CL", "shtab_ask_owner", {"question": "найстаріше активне"})[0])
+        db = sqlite3.connect(self.home / ".pocket_mcp_owner.sqlite")
+        now = time.time()
+        db.executemany("INSERT INTO asks(id, agent_id, agent, status, question, created_at, answered_at) "
+                       "VALUES (?,?,?,?,?,?,?)", [(f"{i:016x}", "hist", "hist", "done", "q", now + 10 + i, now + 10 + i)
+                                                  for i in range(320)])
+        db.commit(); db.close()
+        inbox = self._inbox()
+        self.assertIn(key, [a["id"] for a in inbox["asks"]])
+        self.assertGreaterEqual(inbox["counts"]["open"], 1)
+
+    def test_a4r_answer_is_not_a_b4_approval(self):
+        self._ask_setup()
+        f = self.home / "AI" / "keep.txt"
+        f.write_text("оригінал")
+        self.admin("/agents/claude", {"approval": True})
+        self.addCleanup(self.admin, "/agents/claude", {"approval": False})
+        reply, err = self.tool("CL", "write_file", {"path": str(f), "content": "змінено", "mode": "overwrite"})
+        self.assertIn("чекає підтвердження", reply)
+        pending = [p["id"] for p in self.admin("/approvals")[1]["pending"]]
+        key = self._ask_id(self.tool("CL", "shtab_ask_owner", {"question": "Можна перезаписати keep.txt?",
+                                                               "options": ["Дозволити", "Ні"]})[0])
+        self.admin(f"/asks/{key}/answer", {"answer": "Дозволити"})
+        self.tool("CL", "shtab_owner_answers")
+        self.tool("CL", "shtab_ack_answer", {"id": key, "done": True})
+        self.assertEqual(f.read_text(), "оригінал")
+        self.assertEqual([p["id"] for p in self.admin("/approvals")[1]["pending"]], pending)
+        for p in pending:
+            self.admin(f"/approvals/{p}/reject", {})
+
+    def test_a4r_ids_persist_and_questions_survive_restart(self):
+        self._ask_setup()
+        before = json.loads((self.home / ".pocket_mcp_agents.json").read_text())["agents"]["claude"]["id"]
+        key = self._ask_id(self.tool("CL", "shtab_ask_owner", {"question": "переживу перезапуск?"})[0])
+        self.restart_bridge()
+        after = json.loads((self.home / ".pocket_mcp_agents.json").read_text())["agents"]["claude"]["id"]
+        self.assertEqual(before, after)
+        self.assertTrue(before)
+        self.assertEqual(self._ask(key)["status"], "open")
+        self.admin(f"/asks/{key}/answer", {"answer": "так"})
+        self.assertIn(key, self.tool("CL", "shtab_owner_answers")[0])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

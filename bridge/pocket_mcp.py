@@ -97,6 +97,12 @@ def load_conf():
             token = old.read_text().strip() if old.exists() else secrets.token_urlsafe(24)
             save_conf({"agents": {"claude": {"token": token, "read": [AI_DIR + "/claude"], "write": []}}})
         conf = json.loads(CONF.read_text())
+        # every AI gets a permanent random id: a new AI with an old name never inherits old answers
+        if any(not a.get("id") for a in conf["agents"].values()):
+            for a in conf["agents"].values():
+                if not a.get("id"):
+                    a["id"] = secrets.token_hex(8)
+            save_conf(conf)
     for n, a in conf["agents"].items():
         a.setdefault("enabled", True)
         a.setdefault("shtab", False)
@@ -145,6 +151,8 @@ def expiry(value):
 
 
 class Agent:
+    id = ""
+
     def expired(self):
         try:
             end = expiry(self.expires)
@@ -153,6 +161,7 @@ class Agent:
             return True
 
     def __init__(self, name, d):
+        self.id = d.get("id") or ""
         self.expires = d.get("expires")
         self.name = name
         self.hourly_limit = d.get("hourly_limit", 60)
@@ -181,7 +190,8 @@ def public_url(conf):
 # ---------------- log ----------------
 # Arguments whose text never goes to the log: only their length is written.
 SECRET_ARGS = ("query", "content", "text", "details", "result", "title", "question", "reason",
-               "recommendation", "options", "answer", "note")
+               "recommendation", "options", "answer", "note", "dedup_key", "task_id")
+A4_TOOLS = ("shtab_ask_owner", "shtab_owner_answers", "shtab_ack_answer")
 def log(agent, tool, args, ok, note=""):
     short = {}
     for k, v in args.items():
@@ -300,7 +310,8 @@ def t_list_dbs(ag):
 
 
 def _connect(ag, db):
-    con = sqlite3.connect(f"file:{readable(ag, db)}?mode=ro", uri=True, timeout=5)
+    # as_uri() percent-encodes the checked path, so SQLite opens exactly that file (no %2E%2E or ?/# tricks)
+    con = sqlite3.connect(readable(ag, db).as_uri() + "?mode=ro", uri=True, timeout=5)
     con.execute("PRAGMA query_only=ON")
     return con
 
@@ -669,7 +680,11 @@ def _owner_db():
         reason TEXT, recommendation TEXT, options TEXT, priority TEXT, task_id TEXT, dedup_key TEXT,
         status TEXT NOT NULL, snooze_until REAL, answer TEXT, note TEXT,
         created_at REAL, answered_at REAL, received_at REAL, done_at REAL)""")
-    db.execute("CREATE INDEX IF NOT EXISTS asks_agent ON asks(agent, status)")
+    cols = {r[1] for r in db.execute("PRAGMA table_info(asks)")}
+    for col in ("agent_id TEXT", "fetched_at REAL"):  # older databases: rows without agent_id stay owner-only
+        if col.split()[0] not in cols:
+            db.execute(f"ALTER TABLE asks ADD COLUMN {col}")
+    db.execute("CREATE INDEX IF NOT EXISTS asks_agent ON asks(agent_id, status)")
     try:
         os.chmod(OWNER_DB, 0o600)
     except OSError:
@@ -691,7 +706,7 @@ def _ask_json(r, now=None):
             "options": json.loads(r["options"] or "[]"), "priority": r["priority"], "task_id": r["task_id"],
             "status": status, "snooze_until": r["snooze_until"], "answer": r["answer"], "note": r["note"],
             "created_at": r["created_at"], "answered_at": r["answered_at"], "received_at": r["received_at"],
-            "done_at": r["done_at"]}
+            "done_at": r["done_at"], "fetched_at": r["fetched_at"]}
 
 
 def t_shtab_ask_owner(ag, question, title="", type="decision", reason="", recommendation="", options=None,
@@ -708,24 +723,27 @@ def t_shtab_ask_owner(ag, question, title="", type="decision", reason="", recomm
         raise ValueError("options: a list of up to 6 short answers")
     opts = [_clip(o, 60) for o in (options or []) if _clip(o, 60)]
     dedup_key = _clip(dedup_key, 100)
+    if not ag.id:
+        raise ValueError("this AI has no id yet; the owner should restart the bridge")
     with _owner_lock:
         db = _owner_db()
         try:
             with db:
                 if dedup_key:
-                    old = db.execute("SELECT id, status FROM asks WHERE agent=? AND dedup_key=? AND status IN "
+                    old = db.execute("SELECT id, status FROM asks WHERE agent_id=? AND dedup_key=? AND status IN "
                                      "('open','snoozed','answered') ORDER BY created_at DESC LIMIT 1",
-                                     (ag.name, dedup_key)).fetchone()
+                                     (ag.id, dedup_key)).fetchone()
                     if old:
                         return f"already asked: id={old['id']} ({old['status']}). Check shtab_owner_answers."
-                n = db.execute("SELECT COUNT(*) FROM asks WHERE agent=? AND status IN ('open','snoozed')",
-                               (ag.name,)).fetchone()[0]
+                n = db.execute("SELECT COUNT(*) FROM asks WHERE agent_id=? AND status IN ('open','snoozed')",
+                               (ag.id,)).fetchone()[0]
                 if n >= MAX_OPEN_ASKS:
                     raise ValueError(f"you already have {n} unanswered questions; wait for answers")
                 key = secrets.token_hex(8)
-                db.execute("INSERT INTO asks(id, agent, author, type, title, question, reason, recommendation, options,"
-                           " priority, task_id, dedup_key, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                           (key, ag.name, ag.author, type, _clip(title, 120), question, _clip(reason, 1000),
+                db.execute("INSERT INTO asks(id, agent_id, agent, author, type, title, question, reason, recommendation,"
+                           " options, priority, task_id, dedup_key, status, created_at)"
+                           " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (key, ag.id, ag.name, ag.author, type, _clip(title, 120), question, _clip(reason, 1000),
                             _clip(recommendation, 500), json.dumps(opts, ensure_ascii=False), priority,
                             _clip(task_id, 40), dedup_key, "open", time.time()))
         finally:
@@ -740,10 +758,14 @@ def t_shtab_owner_answers(ag, include_received=False):
     with _owner_lock:
         db = _owner_db()
         try:
-            rows = db.execute(f"SELECT * FROM asks WHERE agent=? AND status IN ({','.join('?' * len(states))}) "
-                              "ORDER BY answered_at", (ag.name, *states)).fetchall()
-            waiting = db.execute("SELECT COUNT(*) FROM asks WHERE agent=? AND status IN ('open','snoozed')",
-                                 (ag.name,)).fetchone()[0]
+            with db:
+                rows = db.execute(f"SELECT * FROM asks WHERE agent_id=? AND status IN ({','.join('?' * len(states))}) "
+                                  "ORDER BY answered_at", (ag.id, *states)).fetchall()
+                # from now on the owner can't change these answers: the AI has seen them
+                db.execute("UPDATE asks SET fetched_at=? WHERE agent_id=? AND status='answered' AND fetched_at IS NULL",
+                           (time.time(), ag.id))
+                waiting = db.execute("SELECT COUNT(*) FROM asks WHERE agent_id=? AND status IN ('open','snoozed')",
+                                     (ag.id,)).fetchone()[0]
         finally:
             db.close()
     out = [{"id": r["id"], "title": r["title"], "question": r["question"], "answer": r["answer"],
@@ -757,11 +779,14 @@ def t_shtab_ack_answer(ag, id, done=False, note=""):
         db = _owner_db()
         try:
             with db:
-                r = db.execute("SELECT status FROM asks WHERE id=? AND agent=?", (str(id), ag.name)).fetchone()
+                r = db.execute("SELECT status, fetched_at FROM asks WHERE id=? AND agent_id=?",
+                               (str(id), ag.id)).fetchone()
                 if not r:  # someone else's question looks exactly like a missing one
-                    raise ValueError(f"no question {id} of yours")
+                    raise ValueError("no such question of yours")
                 if r["status"] not in ("answered", "received"):
-                    raise ValueError(f"question {id} is {r['status']}, not answered yet")
+                    raise ValueError(f"this question is {r['status']}, not answered yet")
+                if not r["fetched_at"]:
+                    raise ValueError("read the answer first with shtab_owner_answers")
                 now = time.time()
                 if done:
                     db.execute("UPDATE asks SET status='done', done_at=?, received_at=COALESCE(received_at, ?), "
@@ -770,7 +795,7 @@ def t_shtab_ack_answer(ag, id, done=False, note=""):
                     db.execute("UPDATE asks SET status='received', received_at=? WHERE id=?", (now, str(id)))
         finally:
             db.close()
-    return f"question {id}: {'done' if done else 'answer received'}"
+    return "done" if done else "answer received"
 
 
 def owner_inbox():
@@ -778,8 +803,11 @@ def owner_inbox():
     with _owner_lock:
         db = _owner_db()
         try:
-            rows = db.execute("SELECT * FROM asks WHERE status!='cancelled' OR created_at > ? ORDER BY created_at DESC "
-                              "LIMIT 300", (now - 30 * 86400,)).fetchall()
+            active = db.execute("SELECT * FROM asks WHERE status IN ('open','snoozed') ORDER BY created_at").fetchall()
+            history = db.execute("SELECT * FROM asks WHERE status NOT IN ('open','snoozed') AND "
+                                 "(status!='cancelled' OR created_at > ?) ORDER BY created_at DESC LIMIT 300",
+                                 (now - 30 * 86400,)).fetchall()
+            rows = list(active) + list(history)
         finally:
             db.close()
     return [_ask_json(r, now) for r in rows]
@@ -799,8 +827,8 @@ def owner_decide(key, action, body):
                     answer = _clip((body or {}).get("answer"), 2000)
                     if not answer:
                         raise ValueError("порожня відповідь")
-                    if state not in ("open", "snoozed", "answered"):
-                        raise ValueError("на це звернення вже відповіли")
+                    if state not in ("open", "snoozed") and not (state == "answered" and not r["fetched_at"]):
+                        raise ValueError("ШІ вже прочитав твою відповідь — змінити її не можна, постав нове питання")
                     db.execute("UPDATE asks SET status='answered', answer=?, answered_at=?, snooze_until=NULL "
                                "WHERE id=?", (answer, now, key))
                 elif action == "snooze":
@@ -1021,7 +1049,12 @@ def handle_rpc(ag, msg):
             text, ok = f"Error: bad arguments ({e})", False
         except Exception as e:
             text, ok = f"Error: {e}", False
-        log(ag.name, name, args, ok, text if not ok else "")
+        # A4: no raw arguments or exception text in the log, only which fields were sent and a fixed code
+        if name in A4_TOOLS:
+            log(ag.name, name, {k: "" for k in args if k in SECRET_ARGS or k in ("type", "priority", "id", "done")},
+                ok, "rejected" if not ok else "")
+        else:
+            log(ag.name, name, args, ok, text if not ok else "")
         result = {"content": [{"type": "text", "text": text}], "isError": not ok}
     else:
         return err(-32601, f"method not found: {method}")
@@ -1234,7 +1267,7 @@ def admin(method, path, body):
             expiry(b.get("expires"))
             if name in agents:
                 raise ValueError(f"«{name}» вже є")
-            agents[name] = {"token": secrets.token_urlsafe(24), "read": _clean_dirs(b.get("read", [f"{AI_DIR}/{name}"])),
+            agents[name] = {"id": secrets.token_hex(8), "token": secrets.token_urlsafe(24), "read": _clean_dirs(b.get("read", [f"{AI_DIR}/{name}"])),
                             "write": _clean_dirs(b.get("write", [])), "shtab": bool(b.get("shtab", False)),
                             "approval": bool(b.get("approval", False)),
                             "enabled": True, "author": str(b.get("author") or default_author(name)).strip()[:40]}

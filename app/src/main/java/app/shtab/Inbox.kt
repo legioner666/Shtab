@@ -42,8 +42,9 @@ fun askKind(type: String): Pair<String, Color> = when (type) {
 }
 
 /** Стан відповіді, щоб видно було, чи ШІ вже отримав рішення. */
-fun askState(status: String): Pair<String, Color> = when (status) {
-    "answered" -> "🔵 Ти відповів — ШІ ще не забрав відповідь" to Blue
+fun askState(status: String, fetched: Boolean = false): Pair<String, Color> = when (status) {
+    "answered" -> if (fetched) "🔵 ШІ прочитав, ще не підтвердив" to Blue
+        else "🔵 Ти відповів — ШІ ще не забрав відповідь (ще можна змінити)" to Blue
     "received" -> "🟢 ШІ отримав рішення" to Green
     "done" -> "✅ Виконано" to Green
     "cancelled" -> "⚪ Скасовано" to Muted
@@ -336,7 +337,7 @@ private fun OwnerTaskCard(t: Task, onOpen: () -> Unit) {
 
 @Composable
 private fun HistoryCard(a: OwnerAsk) {
-    val (state, color) = askState(a.status)
+    val (state, color) = askState(a.status, a.fetchedAt > 0)
     CardBox(color) {
         Text(state, color = color, fontWeight = FontWeight.Bold, fontSize = 13.sp)
         Text(listOf(a.author, if (a.taskId.isNotBlank()) "Задача №${a.taskId}" else "", a.title).filter { it.isNotBlank() }
