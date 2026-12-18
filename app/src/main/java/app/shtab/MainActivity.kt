@@ -72,6 +72,15 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        OwnerAlerts.schedule(this)
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            val permission = android.Manifest.permission.POST_NOTIFICATIONS
+            val prefs = getSharedPreferences("alerts", MODE_PRIVATE)
+            if (!prefs.getBoolean("asked", false)) {
+                prefs.edit().putBoolean("asked", true).apply()
+                requestPermissions(arrayOf(permission), 1)
+            }
+        }
         val hub = Hub(this)
         val bridge = Bridge(this)
         setContent { MaterialTheme(colorScheme = Colors) { App(hub, bridge) } }
