@@ -18,6 +18,7 @@ data class AiAgent(
     val shtab: Boolean,
     val read: List<String>,
     val write: List<String>,
+    val expires: String,
     val url: String,
 )
 
@@ -74,6 +75,7 @@ class Bridge(context: Context) {
         if (a == null) emptyList() else (0 until a.length()).map { a.optString(it) }
 
     private fun agent(o: JSONObject) = AiAgent(
+        expires = o.optString("expires"),
         name = o.optString("name"), author = o.optString("author"),
         enabled = o.optBoolean("enabled", true), shtab = o.optBoolean("shtab", false),
         read = list(o.optJSONArray("read")), write = list(o.optJSONArray("write")), url = o.optString("url"),
@@ -92,11 +94,12 @@ class Bridge(context: Context) {
         return (0 until arr.length()).map { agent(arr.getJSONObject(it)) }
     }
 
-    suspend fun add(name: String, author: String, read: List<String>, write: List<String>, shtab: Boolean): AiAgent =
+    suspend fun add(name: String, author: String, read: List<String>, write: List<String>, shtab: Boolean, hours: Int): AiAgent =
         agent(
             call(
                 "/admin/agents", "POST",
                 JSONObject().put("name", name).put("author", author)
+                    .put("expires", if (hours == 0) "" else java.time.Instant.now().plusSeconds(hours * 3600L).toString())
                     .put("read", JSONArray(read)).put("write", JSONArray(write)).put("shtab", shtab),
             )
         )
