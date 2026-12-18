@@ -1,0 +1,821 @@
+#!/usr/bin/env python3
+"""Pocket AGI MCP bridge v6 for Termux — one server, several AIs, each with its own rights.
+
+No dependencies: Python standard library only.
+
+Two local ports:
+  8765  MCP for AIs (Claude, GPT/Atlas, Gemini, ...) — this one goes through the tunnel
+  8766  admin API for the «Штаб» app — never tunnelled, only reachable on the phone itself
+
+Every AI gets its own token, folders and switches (config ~/.pocket_mcp_agents.json):
+  read / write  folders it may read / write, move and trash in
+  shtab         may read and write «Завдання ШІ» and «Розмова» in Notion (key stays in ~/.secrets/notion)
+  enabled       off = its link stops working at once
+Changes from the app apply immediately, no restart.
+Log of every call, with the AI's name: ~/pocket_mcp_log.md (no AI can read or write it).
+
+Commands:
+  python pocket_mcp.py                 start the server
+  python pocket_mcp.py pair            show the code for the «Штаб» app (Доступи tab)
+  python pocket_mcp.py agents          list AIs and their connector paths
+  python pocket_mcp.py add NAME [--read A,B] [--write C] [--shtab]
+  python pocket_mcp.py remove NAME | newtoken NAME
+Env: POCKET_PORT (8765), POCKET_ADMIN_PORT (8766)
+"""
+import json
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+VERSION = "6.0"
+HOME = Path("~").expanduser()
+CONF = HOME / ".pocket_mcp_agents.json"
+ADMIN_FILE = HOME / ".pocket_mcp_admin"
+LOG = HOME / "pocket_mcp_log.md"
+TUNNEL_LOG = HOME / "mcp_logs" / "tunnel.log"
+NOTION_KEY = HOME / ".secrets" / "notion"
+PORT = int(os.environ.get("POCKET_PORT", "8765"))
+ADMIN_PORT = int(os.environ.get("POCKET_ADMIN_PORT", "8766"))
+AI_DIR = "/storage/emulated/0/Download/AI"
+MAX_ROWS, MAX_BYTES, MAX_WRITE = 200, 200_000, 2_000_000
+PROTOCOL = "2025-06-18"
+
+# Notion databases of «Штаб»
+NOTION_API = os.environ.get("POCKET_NOTION_API", "https://api.notion.com/v1")
+DB_TASKS = "42d8c17e165f81aabbd4fa45d9fa78e1"
+DB_CHAT = "4318c17e165f81d49ae1f97cacd7d259"
+EXECUTORS = ["Pocket AGI", "Claude", "GPT", "Власник"]
+PROJECTS = ["Pocket AGI", "ACOS", "Відео", "Ігри", "Lirnyk", "Sonic Control"]
+PRIORITIES = ["Високий", "Середній", "Низький"]
+AI_STATUSES = ["В роботі", "Потрібен власник", "Готово"]
+
+DENY_DIRS = {".ssh", ".gnupg", ".config", ".termux", ".git", ".secrets", "__pycache__", "node_modules", "Android"}
+DENY_NAMES = {".pocket_mcp_token", ".pocket_mcp_agents.json", ".pocket_mcp_admin", "pocket_mcp_log.md", ".env",
+              ".netrc", ".bash_history", ".python_history", "id_rsa", "id_ed25519"}
+DENY_SUFFIX = (".key", ".pem", ".p12", ".keystore", ".jks")
+DENY_WORDS = ("token", "secret", "password", "credential")
+
+_log_lock = threading.Lock()
+_conf_lock = threading.RLock()
+
+
+# ---------------- config (re-read on change, so the app's edits apply at once) ----------------
+def default_author(name):
+    n = name.lower()
+    return {"claude": "Claude", "atlas": "GPT", "gpt": "GPT", "atlas-gpt": "GPT", "gemini": "Gemini",
+            "pocket-agi": "Pocket AGI"}.get(n, name)
+
+
+def save_conf(conf):
+    tmp = CONF.with_suffix(".tmp")
+    tmp.write_text(json.dumps(conf, indent=2, ensure_ascii=False))
+    os.chmod(tmp, 0o600)
+    tmp.replace(CONF)
+
+
+def load_conf():
+    with _conf_lock:
+        if not CONF.exists():
+            old = HOME / ".pocket_mcp_token"  # keep the link from earlier versions working
+            token = old.read_text().strip() if old.exists() else secrets.token_urlsafe(24)
+            save_conf({"agents": {"claude": {"token": token, "read": ["~/pocket-agi"], "write": [AI_DIR]}}})
+        conf = json.loads(CONF.read_text())
+    for n, a in conf["agents"].items():
+        a.setdefault("enabled", True)
+        a.setdefault("shtab", False)
+        a.setdefault("author", default_author(n))
+        a.setdefault("read", [])
+        a.setdefault("write", [])
+    return conf
+
+
+_cache = {"mtime": None, "conf": None, "routes": {}}
+
+
+def current():
+    with _conf_lock:
+        m = CONF.stat().st_mtime_ns if CONF.exists() else None
+        if m is None or m != _cache["mtime"]:
+            conf = load_conf()
+            _cache.update(mtime=CONF.stat().st_mtime_ns, conf=conf,
+                          routes={f"/{a['token']}/mcp": Agent(n, a) for n, a in conf["agents"].items() if a["enabled"]})
+        return _cache["conf"], _cache["routes"]
+
+
+def admin_token():
+    if not ADMIN_FILE.exists():
+        ADMIN_FILE.write_text("-".join(secrets.token_hex(4).upper() for _ in range(3)))
+        os.chmod(ADMIN_FILE, 0o600)
+    return ADMIN_FILE.read_text().strip()
+
+
+def _paths(lst):
+    return [Path(x).expanduser().resolve() for x in lst]
+
+
+class Agent:
+    def __init__(self, name, d):
+        self.name = name
+        self.author = d.get("author") or default_author(name)
+        self.shtab = bool(d.get("shtab"))
+        self.write = _paths(d.get("write", []))
+        self.read = _paths(d.get("read", []))
+        for w in self.write:
+            if w not in self.read:
+                self.read.append(w)
+        self.default = self.read[0] if self.read else HOME
+
+
+def public_url(conf):
+    if conf.get("public_url"):
+        return conf["public_url"].rstrip("/")
+    try:
+        found = re.findall(r"https://[a-z0-9-]+\.trycloudflare\.com", TUNNEL_LOG.read_text(errors="replace"))
+        return found[-1] if found else ""
+    except OSError:
+        return ""
+
+
+# ---------------- log ----------------
+def log(agent, tool, args, ok, note=""):
+    short = {}
+    for k, v in args.items():
+        s = str(v)
+        short[k] = f"<{len(s)} chars>" if k in ("content", "text", "details", "result") else (s if len(s) < 120 else s[:117] + "...")
+    line = (f"- {time.strftime('%Y-%m-%d %H:%M:%S')} **{agent}** {tool} {json.dumps(short, ensure_ascii=False)} → "
+            f"{'ok' if ok else 'ERROR ' + note[:200]}\n")
+    with _log_lock:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(line)
+
+
+# ---------------- path rules ----------------
+def _denied(p: Path) -> bool:
+    if any(part in DENY_DIRS for part in p.parts):
+        return True
+    n = p.name.lower()
+    return n in DENY_NAMES or n.endswith(DENY_SUFFIX) or n.startswith(".env") or any(w in n for w in DENY_WORDS)
+
+
+def _inside(p, roots):
+    return any(p == r or r in p.parents for r in roots)
+
+
+def readable(ag, rel):
+    rel = rel or "."
+    p = (Path(rel).expanduser() if rel.startswith(("/", "~")) else ag.default / rel).resolve()
+    if not _inside(p, ag.read):
+        raise ValueError("path outside allowed folders: " + ", ".join(map(str, ag.read)))
+    if _denied(p) or p in (LOG, CONF, ADMIN_FILE):
+        raise ValueError("this file/folder is blocked (secrets)")
+    return p
+
+
+def writable(ag, rel):
+    p = readable(ag, rel)
+    if not _inside(p, ag.write):
+        raise ValueError("writing is allowed only in: " + (", ".join(map(str, ag.write)) or "(nowhere — read-only)"))
+    return p
+
+
+def _walk(base, limit):
+    n = 0
+    for d, dirs, files in os.walk(base):
+        dirs[:] = sorted(x for x in dirs if not x.startswith(".") and x not in DENY_DIRS)
+        for f in sorted(files):
+            p = Path(d) / f
+            if f.startswith(".") or _denied(p) or p == LOG:
+                continue
+            yield p
+            n += 1
+            if n >= limit:
+                return
+
+
+def _show(ag, p):
+    return str(p.relative_to(ag.default)) if ag.default in p.parents else str(p)
+
+
+# ---------------- file / db tools ----------------
+def t_list_roots(ag):
+    lines = [f"You are '{ag.name}' (shown in «Штаб» as {ag.author})."]
+    lines += [f"{r}{'  (default)' if r == ag.default else ''}{'  [write]' if r in ag.write else '  [read-only]'}"
+              for r in ag.read]
+    lines.append("«Штаб» tasks and chat: " + ("allowed (shtab_* tools)" if ag.shtab else "not allowed"))
+    return "\n".join(lines)
+
+
+def t_list_files(ag, path="."):
+    out = []
+    for p in _walk(readable(ag, path), 501):
+        st = p.stat()
+        out.append(f"{_show(ag, p)}\t{st.st_size} B\t{time.strftime('%Y-%m-%d %H:%M', time.localtime(st.st_mtime))}")
+    if len(out) > 500:
+        out = out[:500] + ["... (truncated, list a subfolder)"]
+    return "\n".join(out) or "(empty)"
+
+
+def t_read_file(ag, path):
+    return readable(ag, path).read_bytes()[:MAX_BYTES].decode("utf-8", errors="replace")
+
+
+def t_list_dbs(ag):
+    out = [_show(ag, p) for r in ag.read for p in _walk(r, 20000) if p.suffix in (".db", ".sqlite", ".sqlite3")]
+    return "\n".join(out) or "(no .db files found)"
+
+
+def _connect(ag, db):
+    con = sqlite3.connect(f"file:{readable(ag, db)}?mode=ro", uri=True, timeout=5)
+    con.execute("PRAGMA query_only=ON")
+    return con
+
+
+def t_db_schema(ag, db):
+    con = _connect(ag, db)
+    try:
+        rows = con.execute("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name").fetchall()
+        return "\n\n".join(f"-- {t} {n}\n{s};" for t, n, s in rows) or "(empty)"
+    finally:
+        con.close()
+
+
+def t_db_query(ag, db, sql):
+    head = sql.strip().lower()
+    if not head.startswith(("select", "with", "pragma table_info", "explain")):
+        raise ValueError("only read-only queries (SELECT / WITH / PRAGMA table_info) are allowed")
+    con = _connect(ag, db)
+    try:
+        cur = con.execute(sql)
+        cols = [d[0] for d in cur.description or []]
+        rows = cur.fetchmany(MAX_ROWS + 1)
+        return json.dumps({"columns": cols, "rows": rows[:MAX_ROWS], "truncated": len(rows) > MAX_ROWS},
+                          ensure_ascii=False, default=str)
+    finally:
+        con.close()
+
+
+def t_write_file(ag, path, content, mode="create"):
+    p = writable(ag, path)
+    data = content.encode("utf-8")
+    if len(data) > MAX_WRITE:
+        raise ValueError("content too large (max 2 MB)")
+    if p.is_dir():
+        raise ValueError("path is a folder")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if mode == "create":
+        if p.exists():
+            raise ValueError("file exists; use mode=overwrite (keeps a .bak copy) or mode=append")
+        p.write_bytes(data)
+    elif mode == "overwrite":
+        note = ""
+        if p.exists():
+            bak = p.with_name(p.name + ".bak")
+            bak.write_bytes(p.read_bytes())
+            note = f" (previous version saved as {bak.name})"
+        p.write_bytes(data)
+        return f"overwritten {p}{note}"
+    elif mode == "append":
+        with open(p, "ab") as f:
+            f.write(data)
+    else:
+        raise ValueError("mode must be create, overwrite or append")
+    return f"{mode}: {p} ({len(data)} B)"
+
+
+def t_make_dir(ag, path):
+    p = writable(ag, path)
+    p.mkdir(parents=True, exist_ok=True)
+    return f"folder ready: {p}"
+
+
+def t_move(ag, src, dst):
+    a, b = writable(ag, src), writable(ag, dst)
+    if not a.exists():
+        raise ValueError(f"not found: {a}")
+    if a in ag.write:
+        raise ValueError("cannot move a writable root itself")
+    if b.is_dir():
+        b = b / a.name
+    if b.exists():
+        raise ValueError(f"target already exists: {b}")
+    if a.is_dir() and (b == a or a in b.parents):
+        raise ValueError("cannot move a folder into itself")
+    b.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(a), str(b))
+    return f"moved {a} -> {b}"
+
+
+def t_trash(ag, path):
+    a = writable(ag, path)
+    if not a.exists():
+        raise ValueError(f"not found: {a}")
+    root = next(w for w in ag.write if a == w or w in a.parents)
+    if a == root:
+        raise ValueError("cannot trash a writable root")
+    if (root / "_trash") == a or (root / "_trash") in a.parents:
+        raise ValueError("already in _trash; the owner empties it by hand")
+    b = root / "_trash" / time.strftime("%Y%m%d-%H%M%S") / a.relative_to(root)
+    b.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(a), str(b))
+    return f"moved to trash: {b} (owner can restore or delete it)"
+
+
+def t_status(ag):
+    out = [f"time: {time.strftime('%Y-%m-%d %H:%M:%S')}  bridge v{VERSION}"]
+    for label, port in (("llama-server", 8080), ("panel", 8090), ("hub", 8091)):
+        url = f"http://127.0.0.1:{port}/health" if port == 8080 else f"http://127.0.0.1:{port}/"
+        try:
+            with urllib.request.urlopen(url, timeout=2) as r:
+                out.append(f"{label} :{port}: up ({r.status})")
+        except urllib.error.HTTPError as e:
+            out.append(f"{label} :{port}: up ({e.code})")
+        except Exception as e:
+            out.append(f"{label} :{port}: down ({type(e).__name__})")
+    for label, p in (("termux home", HOME), ("phone storage", Path("/storage/emulated/0"))):
+        try:
+            du = shutil.disk_usage(p)
+            out.append(f"free {label}: {du.free / 2**30:.1f} GB of {du.total / 2**30:.1f} GB")
+        except Exception:
+            pass
+    try:
+        with open("/proc/meminfo") as f:
+            mi = {l.split(":")[0]: int(l.split()[1]) for l in f}
+        out.append(f"RAM available: {mi.get('MemAvailable', 0) / 2**20:.1f} GB of {mi.get('MemTotal', 0) / 2**20:.1f} GB")
+    except Exception:
+        pass
+    try:  # needs the Termux:API app + `pkg install termux-api`
+        b = json.loads(subprocess.run(["termux-battery-status"], capture_output=True, text=True, timeout=8).stdout)
+        out.append(f"battery: {b.get('percentage')}% {b.get('status')}, {b.get('temperature')} °C")
+    except Exception:
+        out.append("battery: n/a (install Termux:API)")
+    return "\n".join(out)
+
+
+# ---------------- «Штаб» in Notion (the key never leaves this process) ----------------
+def _notion_key():
+    try:
+        raw = NOTION_KEY.read_text().strip()
+    except OSError:
+        raise ValueError("Notion key not found on the phone (~/.secrets/notion). Owner: agi notion-setup")
+    if raw.startswith("{"):
+        raw = json.loads(raw).get("token", "")
+    return raw.splitlines()[0].strip() if raw else ""
+
+
+def notion(method, path, body=None):
+    req = urllib.request.Request(NOTION_API + path, method=method,
+                                 data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Authorization": f"Bearer {_notion_key()}", "Notion-Version": "2022-06-28",
+                                          "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read()).get("message", "")
+        except Exception:
+            msg = ""
+        raise ValueError(f"Notion {e.code}: {msg}")
+    except urllib.error.URLError as e:
+        raise ValueError(f"Notion unreachable (no internet?): {e.reason}")
+
+
+def _rt(text):
+    return [{"type": "text", "text": {"content": text[i:i + 1900]}} for i in range(0, min(len(text), 1900 * 50), 1900)]
+
+
+def _plain(prop):
+    if not prop:
+        return ""
+    t = prop.get("type")
+    v = prop.get(t)
+    if t in ("title", "rich_text"):
+        return "".join(x.get("plain_text", "") for x in v or [])
+    if t in ("select", "status"):
+        return (v or {}).get("name", "")
+    if t == "unique_id":
+        return f"{v.get('prefix') + '-' if v.get('prefix') else ''}{v.get('number')}"
+    if t == "created_time":
+        return v or ""
+    return str(v)
+
+
+def _task_row(pg):
+    p = pg["properties"]
+    return {"id": _plain(p.get("ID")), "title": _plain(p.get("Завдання")), "status": _plain(p.get("Статус")),
+            "executor": _plain(p.get("Виконавець")), "project": _plain(p.get("Проєкт")),
+            "priority": _plain(p.get("Пріоритет")), "result": _plain(p.get("Результат"))[:300], "url": pg.get("url", "")}
+
+
+def _need_shtab(ag):
+    if not ag.shtab:
+        raise ValueError("«Штаб» access is off for you; the owner can turn it on in the app (Доступи)")
+
+
+def t_shtab_tasks(ag, executor="", include_done=False):
+    _need_shtab(ag)
+    filters = []
+    if not include_done:
+        filters.append({"property": "Статус", "status": {"does_not_equal": "Готово"}})
+    if executor:
+        filters.append({"property": "Виконавець", "select": {"equals": executor}})
+    body = {"page_size": 40, "sorts": [{"timestamp": "created_time", "direction": "descending"}]}
+    if filters:
+        body["filter"] = {"and": filters} if len(filters) > 1 else filters[0]
+    rows = [_task_row(pg) for pg in notion("POST", f"/databases/{DB_TASKS}/query", body).get("results", [])]
+    return json.dumps(rows, ensure_ascii=False, indent=1) if rows else "(no tasks)"
+
+
+def t_shtab_new_task(ag, title, executor, details="", project="", priority="Середній"):
+    _need_shtab(ag)
+    if executor not in EXECUTORS + [ag.author]:
+        raise ValueError(f"executor must be one of {EXECUTORS}")
+    if priority not in PRIORITIES:
+        raise ValueError(f"priority must be one of {PRIORITIES}")
+    props = {"Завдання": {"title": _rt(title[:200])}, "Виконавець": {"select": {"name": executor}},
+             "Пріоритет": {"select": {"name": priority}}, "Статус": {"status": {"name": "Нове"}}}
+    if project:
+        if project not in PROJECTS:
+            raise ValueError(f"project must be one of {PROJECTS}")
+        props["Проєкт"] = {"select": {"name": project}}
+    text = f"Поставив: {ag.author} (через міст)\n\n{details}".strip()
+    children = [{"object": "block", "type": "paragraph", "paragraph": {"rich_text": _rt(chunk)}}
+                for chunk in text.split("\n\n") if chunk.strip()][:50]
+    pg = notion("POST", "/pages", {"parent": {"database_id": DB_TASKS}, "properties": props, "children": children})
+    r = _task_row(pg)
+    return f"created task {r['id'] or ''} «{r['title']}» for {executor}: {r['url']}"
+
+
+def _find_task(task_id):
+    m = re.search(r"(\d+)\s*$", str(task_id))
+    if not m:
+        raise ValueError("task_id: give the number, e.g. 12 or AGI-TASK-12")
+    res = notion("POST", f"/databases/{DB_TASKS}/query",
+                 {"filter": {"property": "ID", "unique_id": {"equals": int(m.group(1))}}, "page_size": 1})
+    if not res.get("results"):
+        raise ValueError(f"task {task_id} not found")
+    return res["results"][0]
+
+
+def t_shtab_update_task(ag, task_id, status, result=""):
+    _need_shtab(ag)
+    if status not in AI_STATUSES:
+        raise ValueError(f"status must be one of {AI_STATUSES}")
+    pg = _find_task(task_id)
+    row = _task_row(pg)
+    if row["executor"] != ag.author:
+        raise ValueError(f"task {row['id']} belongs to {row['executor']}; you may update only tasks assigned to {ag.author}")
+    props = {"Статус": {"status": {"name": status}}}
+    if result:
+        props["Результат"] = {"rich_text": _rt(f"{time.strftime('%Y-%m-%d')} ({ag.author}): {result}")}
+    notion("PATCH", f"/pages/{pg['id']}", {"properties": props})
+    return f"task {row['id']} → {status}"
+
+
+def t_shtab_chat(ag, limit=20):
+    _need_shtab(ag)
+    limit = max(1, min(int(limit), 60))
+    res = notion("POST", f"/databases/{DB_CHAT}/query",
+                 {"page_size": limit, "sorts": [{"timestamp": "created_time", "direction": "descending"}]})
+    out = []
+    for pg in reversed(res.get("results", [])):
+        p = pg["properties"]
+        text = _plain(p.get("Текст")) or _plain(p.get("Повідомлення"))
+        to = _plain(p.get("Кому")) or "Усім"
+        out.append(f"[{pg.get('created_time', '')[:16].replace('T', ' ')} UTC] {_plain(p.get('Автор'))} → {to}: {text}")
+    return "\n".join(out) or "(no messages)"
+
+
+def t_shtab_say(ag, text, to="Усім"):
+    _need_shtab(ag)
+    if not text.strip():
+        raise ValueError("empty message")
+    props = {"Повідомлення": {"title": _rt(text.strip().splitlines()[0][:80])}, "Текст": {"rich_text": _rt(text.strip())},
+             "Автор": {"select": {"name": ag.author}}, "Кому": {"select": {"name": to or "Усім"}}}
+    notion("POST", "/pages", {"parent": {"database_id": DB_CHAT}, "properties": props})
+    return f"sent to «Розмова» as {ag.author} → {to or 'Усім'}"
+
+
+# ---------------- tool table ----------------
+def _s(props, req):
+    return {"type": "object", "properties": props, "required": req}
+
+
+STR = {"type": "string"}
+
+
+def EN(xs):
+    return {"type": "string", "enum": xs}
+
+
+R, W, S = "read", "write", "shtab"
+TOOLS = {
+    "list_roots": (t_list_roots, "Show which folders on the phone are open to you, where you may write and whether "
+                   "«Штаб» is allowed. Call first.", _s({}, []), R),
+    "status": (t_status, "Phone status: llama-server, panel, hub, free storage, RAM, battery.", _s({}, []), R),
+    "list_files": (t_list_files, "List files (size, modified time) in an allowed folder. Relative paths start from the "
+                   "default folder; absolute paths also work.", _s({"path": STR}, []), R),
+    "read_file": (t_read_file, "Read a text file in an allowed folder (first 200 KB).", _s({"path": STR}, ["path"]), R),
+    "list_dbs": (t_list_dbs, "List SQLite databases in your allowed folders.", _s({}, []), R),
+    "db_schema": (t_db_schema, "Show CREATE statements of a SQLite database.", _s({"db": STR}, ["db"]), R),
+    "db_query": (t_db_query, "Run a read-only SQL query (SELECT/WITH) on a SQLite database, max 200 rows.",
+                 _s({"db": STR, "sql": STR}, ["db", "sql"]), R),
+    "write_file": (t_write_file, "Write a UTF-8 text file in a [write] folder. mode: create (default, fails if exists), "
+                   "overwrite (saves old version as .bak), append.",
+                   _s({"path": STR, "content": STR, "mode": EN(["create", "overwrite", "append"])},
+                      ["path", "content"]), W),
+    "make_dir": (t_make_dir, "Create a folder inside a [write] folder.", _s({"path": STR}, ["path"]), W),
+    "move": (t_move, "Move or rename a file/folder inside [write] folders. If dst is an existing folder, moves into it. "
+             "Never overwrites.", _s({"src": STR, "dst": STR}, ["src", "dst"]), W),
+    "trash": (t_trash, "Delete safely: moves a file/folder to _trash/<timestamp>/ in the same [write] folder. "
+              "Only the owner empties _trash.", _s({"path": STR}, ["path"]), W),
+    "shtab_tasks": (t_shtab_tasks, "List tasks of «Штаб» (Notion «Завдання ШІ»), newest first, open ones by default.",
+                    _s({"executor": EN(EXECUTORS + ["Gemini"]), "include_done": {"type": "boolean"}}, []), S),
+    "shtab_new_task": (t_shtab_new_task, "Create a task in «Штаб» for Pocket AGI, Claude, GPT, the owner (Власник) or "
+                       "yourself. Status starts as Нове.",
+                       _s({"title": STR, "executor": STR, "details": STR, "project": EN(PROJECTS),
+                           "priority": EN(PRIORITIES)}, ["title", "executor"]), S),
+    "shtab_update_task": (t_shtab_update_task, "Set status (В роботі / Потрібен власник / Готово) and result of a task "
+                          "assigned to you. task_id is the number, e.g. 12.",
+                          _s({"task_id": STR, "status": EN(AI_STATUSES), "result": STR}, ["task_id", "status"]), S),
+    "shtab_chat": (t_shtab_chat, "Read the latest messages of «Розмова» — the shared chat of the owner, Pocket AGI, "
+                   "Claude and GPT.", _s({"limit": {"type": "integer"}}, []), S),
+    "shtab_say": (t_shtab_say, "Write a message to «Розмова» under your own name.",
+                  _s({"text": STR, "to": EN(["Усім", "Власник", "Pocket AGI", "Claude", "GPT"])}, ["text"]), S),
+}
+
+
+def tools_for(ag):
+    return {n: t for n, t in TOOLS.items()
+            if t[3] == R or (t[3] == W and ag.write) or (t[3] == S and ag.shtab)}
+
+
+# ---------------- MCP / JSON-RPC ----------------
+def handle_rpc(ag, msg):
+    mid, method, params = msg.get("id"), msg.get("method", ""), msg.get("params") or {}
+    if mid is None:
+        return None
+
+    def err(c, m):
+        return {"jsonrpc": "2.0", "id": mid, "error": {"code": c, "message": m}}
+
+    tools = tools_for(ag)
+    if method == "initialize":
+        result = {"protocolVersion": params.get("protocolVersion", PROTOCOL), "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "pocket-agi", "version": VERSION},
+                  "instructions": "Access to the owner's phone (Pocket AGI) and, if allowed, «Штаб» tasks and chat. "
+                                  "Call list_roots first. Never move, trash or overwrite without the owner's request. "
+                                  "Every call is logged."}
+    elif method == "ping":
+        result = {}
+    elif method == "tools/list":
+        result = {"tools": [{"name": n, "description": t[1], "inputSchema": t[2]} for n, t in tools.items()]}
+    elif method == "tools/call":
+        name, args = params.get("name"), params.get("arguments") or {}
+        if name not in tools:
+            return err(-32602, f"unknown tool {name}")
+        try:
+            text, ok = tools[name][0](ag, **args), True
+        except TypeError as e:
+            text, ok = f"Error: bad arguments ({e})", False
+        except Exception as e:
+            text, ok = f"Error: {e}", False
+        log(ag.name, name, args, ok, text if not ok else "")
+        result = {"content": [{"type": "text", "text": text}], "isError": not ok}
+    else:
+        return err(-32601, f"method not found: {method}")
+    return {"jsonrpc": "2.0", "id": mid, "result": result}
+
+
+class Base(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code, body=None):
+        self.send_response(code)
+        data = b"" if body is None else json.dumps(body, ensure_ascii=False).encode()
+        if body is not None:
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        if n > 1_000_000:
+            raise ValueError("too large")
+        return json.loads(self.rfile.read(n) or b"null")
+
+
+class MCP(Base):
+    def _agent(self):
+        return current()[1].get(self.path.split("?")[0])
+
+    def do_GET(self):
+        self._send(405 if self._agent() else 404)
+
+    do_DELETE = do_GET
+
+    def do_POST(self):
+        ag = self._agent()
+        if not ag:
+            return self._send(404)
+        try:
+            msg = self._body()
+        except Exception:
+            return self._send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
+        if isinstance(msg, list):
+            out = [r for r in (handle_rpc(ag, m) for m in msg if isinstance(m, dict)) if r is not None]
+            return self._send(200, out) if out else self._send(202)
+        if not isinstance(msg, dict):
+            return self._send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid"}})
+        r = handle_rpc(ag, msg)
+        return self._send(200, r) if r is not None else self._send(202)
+
+
+# ---------------- admin API for the «Штаб» app (127.0.0.1:8766 only, never tunnelled) ----------------
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+
+def _clean_dirs(lst):
+    out = []
+    for x in lst or []:
+        x = str(x).strip()
+        if not x:
+            continue
+        if not x.startswith(("/", "~")):
+            raise ValueError(f"папка має починатися з / або ~ : {x}")
+        if Path(x).expanduser().resolve() == Path("/"):
+            raise ValueError("усю файлову систему відкрити не можна")
+        out.append(x)
+    return out
+
+
+def _ensure_dirs(dirs):
+    """Folders inside Download/AI that don't exist yet are created, so a new AI starts with its own folder."""
+    root = Path(AI_DIR).resolve()
+    for x in dirs:
+        p = Path(x).expanduser().resolve()
+        if root in p.parents and not p.exists():
+            p.mkdir(parents=True, exist_ok=True)
+
+
+def agent_json(conf, n, a):
+    pub = public_url(conf)
+    return {"name": n, "author": a["author"], "enabled": a["enabled"], "shtab": a["shtab"],
+            "read": a["read"], "write": a["write"], "url": f"{pub}/{a['token']}/mcp" if pub else ""}
+
+
+def admin(method, path, body):
+    with _conf_lock:
+        conf = load_conf()
+        agents = conf["agents"]
+        parts = [p for p in path.split("?")[0].split("/") if p][1:]  # drop "admin"
+
+        if method == "GET" and parts == ["status"]:
+            return {"version": VERSION, "public_url": public_url(conf), "public_url_fixed": bool(conf.get("public_url")),
+                    "agents": len(agents), "notion_key": NOTION_KEY.exists()}
+        if method == "POST" and parts == ["public_url"]:
+            url = str((body or {}).get("url", "")).strip().rstrip("/")
+            if url and not url.startswith("https://"):
+                raise ValueError("адреса має починатися з https://")
+            if url:
+                conf["public_url"] = url
+            else:
+                conf.pop("public_url", None)
+            save_conf(conf)
+            return {"public_url": public_url(conf)}
+        if method == "GET" and parts == ["agents"]:
+            return {"agents": [agent_json(conf, n, a) for n, a in agents.items()], "public_url": public_url(conf)}
+        if method == "GET" and parts == ["log"]:
+            try:
+                lines = LOG.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                lines = []
+            return {"lines": lines[-150:][::-1]}
+        if method == "POST" and parts == ["agents"]:
+            b = body or {}
+            name = str(b.get("name", "")).strip().lower()
+            if not NAME_RE.match(name):
+                raise ValueError("ім'я: латинські літери, цифри, - або _, до 32 символів")
+            if name in agents:
+                raise ValueError(f"«{name}» вже є")
+            agents[name] = {"token": secrets.token_urlsafe(24), "read": _clean_dirs(b.get("read", [AI_DIR])),
+                            "write": _clean_dirs(b.get("write", [])), "shtab": bool(b.get("shtab", False)),
+                            "enabled": True, "author": str(b.get("author") or default_author(name)).strip()[:40]}
+            _ensure_dirs(agents[name]["read"] + agents[name]["write"])
+            save_conf(conf)
+            return agent_json(conf, name, agents[name])
+        if len(parts) >= 2 and parts[0] == "agents":
+            name = parts[1]
+            if name not in agents:
+                raise LookupError(f"ШІ «{name}» немає")
+            a = agents[name]
+            if method == "POST" and len(parts) == 2:
+                b = body or {}
+                for k in ("read", "write"):
+                    if k in b:
+                        a[k] = _clean_dirs(b[k])
+                        _ensure_dirs(a[k])
+                for k in ("shtab", "enabled"):
+                    if k in b:
+                        a[k] = bool(b[k])
+                if str(b.get("author", "")).strip():
+                    a["author"] = str(b["author"]).strip()[:40]
+                save_conf(conf)
+                return agent_json(conf, name, a)
+            if method == "POST" and parts[2:] == ["token"]:
+                a["token"] = secrets.token_urlsafe(24)
+                save_conf(conf)
+                return agent_json(conf, name, a)
+            if method == "POST" and parts[2:] == ["delete"]:
+                del agents[name]
+                save_conf(conf)
+                return {"deleted": name}
+    raise LookupError("невідомий запит")
+
+
+class Admin(Base):
+    def _go(self, method):
+        given = self.headers.get("X-Admin-Token", "").strip().upper()
+        if not secrets.compare_digest(given.encode(), admin_token().encode()):
+            return self._send(403, {"error": "Невірний код. У Termux: python ~/pocket_mcp.py pair"})
+        try:
+            body = self._body() if method == "POST" else None
+            return self._send(200, admin(method, self.path, body))
+        except LookupError as e:
+            return self._send(404, {"error": str(e)})
+        except Exception as e:
+            return self._send(400, {"error": str(e)})
+
+    def do_GET(self):
+        self._go("GET")
+
+    def do_POST(self):
+        self._go("POST")
+
+
+# ---------------- CLI ----------------
+def print_agents(conf):
+    pub = public_url(conf) or "https://<tunnel-host>"
+    for n, a in conf["agents"].items():
+        ag = Agent(n, a)
+        print(f"\n[{n}] as «{a['author']}»{'' if a['enabled'] else '  (OFF)'}  connector: {pub}/{a['token']}/mcp")
+        print("   read :", ", ".join(map(str, ag.read)) or "-")
+        print("   write:", ", ".join(map(str, ag.write)) or "- (read-only)")
+        print("   Штаб :", "yes" if a["shtab"] else "no")
+
+
+def _opt(argv, key):
+    if key in argv:
+        i = argv.index(key)
+        return [x for x in argv[i + 1].split(",") if x] if i + 1 < len(argv) else []
+    return None
+
+
+def main(argv):
+    conf = load_conf()
+    cmd = argv[0] if argv else "serve"
+    if cmd == "agents":
+        print_agents(conf)
+    elif cmd == "pair":
+        print(f"Код для «Штабу» (вкладка «Доступи»): {admin_token()}\nНікому його не пересилай.")
+    elif cmd == "add" and len(argv) > 1:
+        try:
+            a = admin("POST", "/admin/agents", {"name": argv[1], "read": _opt(argv, "--read") or [AI_DIR],
+                                                "write": _opt(argv, "--write") or [], "shtab": "--shtab" in argv})
+        except Exception as e:
+            sys.exit(str(e))
+        new = load_conf()
+        print_agents({**new, "agents": {a["name"]: new["agents"][a["name"]]}})
+    elif cmd == "remove" and len(argv) > 1:
+        conf["agents"].pop(argv[1], None)
+        save_conf(conf)
+        print(f"removed '{argv[1]}'")
+    elif cmd == "newtoken" and len(argv) > 1 and argv[1] in conf["agents"]:
+        conf["agents"][argv[1]]["token"] = secrets.token_urlsafe(24)
+        save_conf(conf)
+        new = load_conf()
+        print_agents({**new, "agents": {argv[1]: new["agents"][argv[1]]}})
+    elif cmd == "serve":
+        admin_token()
+        print_agents(conf)
+        print(f"\nBridge v{VERSION}. MCP 127.0.0.1:{PORT}, app 127.0.0.1:{ADMIN_PORT}. Log: {LOG}")
+        threading.Thread(target=ThreadingHTTPServer(("127.0.0.1", ADMIN_PORT), Admin).serve_forever, daemon=True).start()
+        ThreadingHTTPServer(("127.0.0.1", PORT), MCP).serve_forever()
+    else:
+        print(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
