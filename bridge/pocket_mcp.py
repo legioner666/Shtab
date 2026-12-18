@@ -730,7 +730,9 @@ def _ensure_dirs(dirs):
 
 def agent_json(conf, n, a):
     pub = public_url(conf)
-    return {"name": n, "author": a["author"], "enabled": a["enabled"], "approval": bool(a.get("approval")), "shtab": a["shtab"],
+    # Only expose explicitly public settings; never spread the config or token.
+    options = {k: a[k] for k in ("expires", "approval", "hourly_limit") if k in a and a[k] is not None}
+    return {**options, "name": n, "author": a["author"], "enabled": a["enabled"], "shtab": a["shtab"],
             "read": a["read"], "write": a["write"], "url": f"{pub}/{a['token']}/mcp" if pub else ""}
 
 
@@ -778,7 +780,8 @@ def admin(method, path, body):
                 raise ValueError(f"«{name}» вже є")
             agents[name] = {"token": secrets.token_urlsafe(24), "read": _clean_dirs(b.get("read", [AI_DIR])),
                             "write": _clean_dirs(b.get("write", [])), "shtab": bool(b.get("shtab", False)),
-                            "enabled": True, "approval": bool(b.get("approval")), "author": str(b.get("author") or default_author(name)).strip()[:40]}
+                            "approval": bool(b.get("approval", False)),
+                            "enabled": True, "author": str(b.get("author") or default_author(name)).strip()[:40]}
             _ensure_dirs(agents[name]["read"] + agents[name]["write"])
             save_conf(conf)
             return agent_json(conf, name, agents[name])
