@@ -69,6 +69,20 @@ class BridgeTest(unittest.TestCase):
         cls.notion.wait(5)
         cls.tmp.cleanup()
 
+    @classmethod
+    def restart_bridge(cls):
+        cls.bridge.terminate()
+        cls.bridge.wait(5)
+        cls.bridge = subprocess.Popen([sys.executable, str(BRIDGE)], env=cls.env,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(50):
+            try:
+                urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{cls.ap}/admin/status",
+                                                              headers={"X-Admin-Token": cls.code}), timeout=1)
+                return
+            except Exception:
+                time.sleep(0.1)
+
     # --- helpers ---
     def http(self, port, path, body=None, headers=None):
         req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method="POST" if body is not None else "GET",
@@ -311,6 +325,117 @@ class BridgeTest(unittest.TestCase):
         self.assertIn("panic", self.admin("/log")[1]["lines"][0])
         self.admin("/agents/claude", {"enabled": True})
         self.assertIn("write_file", self.tools("CL"))
+
+    # --- A4 «Від мене» ---
+    def _ask_setup(self):
+        self.admin("/agents/claude", {"shtab": True})
+        self.addCleanup(self.admin, "/agents/claude", {"shtab": False})
+        self.admin("/agents", {"name": "other", "read": [], "shtab": True})
+        self.addCleanup(self.admin, "/agents/other/delete", {})
+        return self.token_of("other")
+
+    def _ask_id(self, reply):
+        import re
+        m = re.search(r"id=([a-f0-9]{16})", reply)
+        self.assertTrue(m, reply)
+        return m.group(1)
+
+    def _inbox(self):
+        st, r = self.admin("/inbox")
+        self.assertEqual(st, 200, r)
+        return r
+
+    def _ask(self, key):
+        return next(a for a in self._inbox()["asks"] if a["id"] == key)
+
+    def test_a4_flow_isolation_dedup(self):
+        other = self._ask_setup()
+        args = {"question": "Чи починати YouTube?", "title": "YouTube", "reason": "напрям не затверджено",
+                "recommendation": "Відкласти", "options": ["Почати", "Відкласти", "Скасувати"],
+                "task_id": "25", "dedup_key": "youtube-25", "priority": "high"}
+        reply, err = self.tool("CL", "shtab_ask_owner", args)
+        self.assertFalse(err, reply)
+        key = self._ask_id(reply)
+        again, err = self.tool("CL", "shtab_ask_owner", args)
+        self.assertIn("already asked", again)
+        self.assertIn(key, again)
+        a = self._ask(key)
+        self.assertEqual((a["status"], a["author"], a["options"], a["task_id"]), ("open", "Claude", args["options"], "25"))
+        self.assertGreaterEqual(self._inbox()["counts"]["open"], 1)
+        # no answer yet
+        self.assertEqual(json.loads(self.tool("CL", "shtab_owner_answers")[0])["answers"], [])
+        self.assertTrue(self.tool("CL", "shtab_ack_answer", {"id": key})[1])
+        # owner answers
+        self.assertEqual(self.admin(f"/asks/{key}/answer", {"answer": ""})[0], 400)
+        self.assertEqual(self.admin(f"/asks/{key}/answer", {"answer": "Відкласти"}, "bad")[0], 403)
+        self.assertEqual(self.admin(f"/asks/{key}/answer", {"answer": "Відкласти"})[1]["status"], "answered")
+        # only the asking AI sees and confirms it
+        self.assertEqual(json.loads(self.tool(other, "shtab_owner_answers")[0])["answers"], [])
+        out, err = self.tool(other, "shtab_ack_answer", {"id": key})
+        self.assertTrue(err)
+        self.assertIn("of yours", out)
+        got = json.loads(self.tool("CL", "shtab_owner_answers")[0])["answers"]
+        self.assertEqual([(g["id"], g["answer"]) for g in got], [(key, "Відкласти")])
+        self.assertFalse(self.tool("CL", "shtab_ack_answer", {"id": key})[1])
+        self.assertEqual(self._ask(key)["status"], "received")
+        self.assertEqual(json.loads(self.tool("CL", "shtab_owner_answers")[0])["answers"], [])
+        self.assertFalse(self.tool("CL", "shtab_ack_answer", {"id": key, "done": True, "note": "відклав"})[1])
+        self.assertEqual(self._ask(key)["status"], "done")
+        # answered/finished question no longer blocks the same dedup_key
+        self.assertNotIn("already asked", self.tool("CL", "shtab_ask_owner", args)[0])
+        # the log keeps no question or answer text
+        lines = "\n".join(self.admin("/log")[1]["lines"])
+        for secret in ("YouTube", "Відкласти", "напрям"):
+            self.assertNotIn(secret, lines)
+
+    def test_a4_bad_input_and_rights(self):
+        self._ask_setup()
+        self.assertTrue(self.tool("CL", "shtab_ask_owner", {"question": " "})[1])
+        self.assertTrue(self.tool("CL", "shtab_ask_owner", {"question": "q", "type": "grant"})[1])
+        self.assertTrue(self.tool("CL", "shtab_ask_owner", {"question": "q", "options": "abc"})[1])
+        self.assertTrue(self.tool("CL", "shtab_ask_owner", {"question": "q", "options": list("1234567")})[1])
+        self.admin("/agents", {"name": "noshtab", "read": []})
+        self.addCleanup(self.admin, "/agents/noshtab/delete", {})
+        self.assertNotIn("shtab_ask_owner", self.tools(self.token_of("noshtab")))
+
+    def test_a4_limit_b3(self):
+        self.admin("/agents", {"name": "asker", "read": [], "shtab": True, "hourly_limit": 1})
+        self.addCleanup(self.admin, "/agents/asker/delete", {})
+        t = self.token_of("asker")
+        self.assertFalse(self.tool(t, "shtab_ask_owner", {"question": "перше"})[1])
+        out, err = self.tool(t, "shtab_ask_owner", {"question": "друге"})
+        self.assertTrue(err)
+        self.assertIn("limit", out)
+
+    def test_a4_snooze_cancel_restart(self):
+        self._ask_setup()
+        key = self._ask_id(self.tool("CL", "shtab_ask_owner", {"question": "Відкласти мене", "type": "action"})[0])
+        self.assertEqual(self.admin(f"/asks/{key}/snooze", {"until": time.time() - 5})[0], 400)
+        self.assertEqual(self.admin(f"/asks/{key}/snooze", {"until": time.time() + 3600})[1]["status"], "snoozed")
+        self.assertGreaterEqual(self._inbox()["counts"]["snoozed"], 1)
+        self.admin(f"/asks/{key}/snooze", {"until": time.time() + 1})
+        time.sleep(1.1)
+        self.assertEqual(self._ask(key)["status"], "open")  # snooze over → waiting again
+        # survives a bridge restart
+        self.restart_bridge()
+        self.assertEqual(self._ask(key)["status"], "open")
+        self.assertEqual(self.admin(f"/asks/{key}/cancel", {})[1]["status"], "cancelled")
+        self.assertTrue(self.tool("CL", "shtab_ack_answer", {"id": key})[1])
+        self.assertEqual(self.admin("/asks/0123456789abcdef/answer", {"answer": "x"})[0], 404)
+
+    def test_a4_database_is_blocked(self):
+        self._ask_setup()
+        self.tool("CL", "shtab_ask_owner", {"question": "секретне питання"})
+        self.admin("/agents", {"name": "homer", "read": [str(self.home)]})
+        self.addCleanup(self.admin, "/agents/homer/delete", {})
+        t = self.token_of("homer")
+        for name in (".pocket_mcp_owner.sqlite", ".pocket_mcp_owner.sqlite-wal", ".pocket_mcp_owner.sqlite-journal"):
+            self.assertTrue(self.tool(t, "read_file", {"path": str(self.home / name)})[1], name)
+            self.assertTrue(self.tool(t, "read_file_base64", {"path": str(self.home / name)})[1], name)
+        self.assertTrue(self.tool(t, "db_query", {"db": str(self.home / ".pocket_mcp_owner.sqlite"),
+                                                  "sql": "select * from asks"})[1])
+        self.assertNotIn("pocket_mcp_owner", self.tool(t, "list_dbs")[0])
+        self.assertIn("(no matches)", self.tool(t, "search_files", {"query": "секретне"})[0])
 
 
 if __name__ == "__main__":

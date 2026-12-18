@@ -87,13 +87,24 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-enum class Tab(val label: String) { CHAT("Розмова"), TASKS("Задачі"), AGI("Pocket AGI"), FILES("Файли"), ACCESS("Доступи"), SETTINGS("Налашт.") }
+enum class Tab(val label: String) { INBOX("Від мене"), CHAT("Розмова"), TASKS("Задачі"), AGI("Pocket AGI"), FILES("Файли"), ACCESS("Доступи"), SETTINGS("Налашт.") }
 
 @Composable
 fun App(hub: Hub, bridge: Bridge) {
     var tab by rememberSaveable { mutableStateOf(if (hub.token.isBlank()) Tab.SETTINGS else Tab.CHAT) }
     var showPanel by remember { mutableStateOf(false) }
+    var inbox by remember { mutableStateOf(0) }
+    var touched by rememberSaveable { mutableStateOf(false) }
     val snack = remember { SnackbarHostState() }
+    // Є що вирішити — Штаб відкривається одразу на «Від мене»
+    LaunchedEffect(Unit) {
+        while (true) {
+            inbox = inboxCount(hub, bridge)
+            if (inbox > 0 && !touched && tab == Tab.CHAT) tab = Tab.INBOX
+            touched = true
+            kotlinx.coroutines.delay(60_000)
+        }
+    }
 
     if (showPanel) {
         PanelScreen(hub.panelUrl) { showPanel = false }
@@ -106,10 +117,12 @@ fun App(hub: Hub, bridge: Bridge) {
             NavigationBar(containerColor = Panel) {
                 Tab.entries.forEach { t ->
                     NavigationBarItem(
-                        selected = tab == t, onClick = { tab = t },
+                        selected = tab == t, onClick = { tab = t; touched = true },
+                        alwaysShowLabel = false,
                         icon = {
-                            Icon(
+                            BadgedBox(badge = { if (t == Tab.INBOX && inbox > 0) Badge { Text("$inbox") } }) { Icon(
                                 when (t) {
+                                    Tab.INBOX -> Icons.Filled.Notifications
                                     Tab.CHAT -> Icons.Filled.Face
                                     Tab.TASKS -> Icons.Filled.List
                                     Tab.AGI -> Icons.Filled.Home
@@ -117,7 +130,7 @@ fun App(hub: Hub, bridge: Bridge) {
                                     Tab.ACCESS -> Icons.Filled.Lock
                                     Tab.SETTINGS -> Icons.Filled.Settings
                                 }, contentDescription = t.label
-                            )
+                            ) }
                         },
                         label = { Text(t.label, fontSize = 10.sp, maxLines = 1) },
                     )
@@ -127,6 +140,7 @@ fun App(hub: Hub, bridge: Bridge) {
     ) { pad ->
         Box(Modifier.padding(pad).fillMaxSize()) {
             when (tab) {
+                Tab.INBOX -> InboxScreen(hub, bridge, snack, openChat = { tab = Tab.CHAT }) { inbox = it }
                 Tab.CHAT -> ChatScreen(hub, snack)
                 Tab.TASKS -> TasksScreen(hub, snack)
                 Tab.AGI -> AgiScreen(hub, snack) { showPanel = true }
@@ -659,6 +673,7 @@ fun SettingsScreen(hub: Hub, snack: SnackbarHostState, done: () -> Unit) {
                     "• Pocket AGI бере свої задачі сам, план підтверджуєш у панелі.\n" +
                     "• Claude і GPT беруть свої задачі, коли ти відкриваєш їхні чати або за розкладом.\n" +
                     "• Файли — це папка Download/AI на телефоні.\n" +
+                    "• «Від мене» — усе, що чекає твого рішення: питання ШІ, підтвердження, задачі «Потрібен власник».\n" +
                     "• «Доступи» — які ШІ (Claude, GPT, Gemini) бачать телефон через міст, які папки, і журнал їхніх дій.\n" +
                     "• Додаток працює лише з цим телефоном (127.0.0.1), в інтернет нічого не надсилає.",
                 fontSize = 13.sp, color = Muted, modifier = Modifier.padding(top = 6.dp),
@@ -667,7 +682,7 @@ fun SettingsScreen(hub: Hub, snack: SnackbarHostState, done: () -> Unit) {
     }
 }
 
-object BuildConfigCompat { const val version = "0.4.0" }
+object BuildConfigCompat { const val version = "0.5.0" }
 
 @Composable
 fun ErrorBox(msg: String) {

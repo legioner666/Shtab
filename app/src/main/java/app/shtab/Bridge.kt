@@ -23,6 +23,16 @@ data class AiAgent(
     val url: String,
 )
 
+/** Звернення ШІ до власника (вкладка «Від мене»). */
+data class OwnerAsk(
+    val id: String, val agent: String, val author: String, val type: String, val title: String,
+    val question: String, val reason: String, val recommendation: String, val options: List<String>,
+    val priority: String, val taskId: String, val status: String, val snoozeUntil: Double,
+    val answer: String, val note: String, val createdAt: Double, val answeredAt: Double,
+)
+
+data class InboxCounts(val open: Int, val snoozed: Int, val resolved: Int, val approvals: Int)
+
 data class BridgeStatus(val version: String, val publicUrl: String, val fixedUrl: Boolean, val notionKey: Boolean)
 
 /**
@@ -120,6 +130,40 @@ class Bridge(context: Context) {
     suspend fun setEnabled(name: String, on: Boolean) = update(name, JSONObject().put("enabled", on))
 
     suspend fun setShtab(name: String, on: Boolean) = update(name, JSONObject().put("shtab", on))
+
+    private fun ask(o: JSONObject) = OwnerAsk(
+        id = o.optString("id"), agent = o.optString("agent"), author = o.optString("author"),
+        type = o.optString("type"), title = o.optString("title"), question = o.optString("question"),
+        reason = o.optString("reason"), recommendation = o.optString("recommendation"),
+        options = list(o.optJSONArray("options")), priority = o.optString("priority"),
+        taskId = o.optString("task_id"), status = o.optString("status"),
+        snoozeUntil = o.optDouble("snooze_until", 0.0).let { if (it.isNaN()) 0.0 else it },
+        answer = o.optString("answer").let { if (it == "null") "" else it },
+        note = o.optString("note").let { if (it == "null") "" else it },
+        createdAt = o.optDouble("created_at", 0.0), answeredAt = o.optDouble("answered_at", 0.0).let { if (it.isNaN()) 0.0 else it },
+    )
+
+    suspend fun inbox(): Pair<List<OwnerAsk>, InboxCounts> {
+        val o = call("/admin/inbox")
+        val arr = o.optJSONArray("asks") ?: JSONArray()
+        val c = o.optJSONObject("counts") ?: JSONObject()
+        return (0 until arr.length()).map { ask(arr.getJSONObject(it)) } to
+            InboxCounts(c.optInt("open"), c.optInt("snoozed"), c.optInt("resolved"), c.optInt("approvals"))
+    }
+
+    suspend fun openAskIds(): List<String> = inbox().first.filter { it.status == "open" }.map { it.id }
+
+    suspend fun answerAsk(id: String, answer: String) {
+        call("/admin/asks/${enc(id)}/answer", "POST", JSONObject().put("answer", answer))
+    }
+
+    suspend fun snoozeAsk(id: String, untilEpochSec: Long) {
+        call("/admin/asks/${enc(id)}/snooze", "POST", JSONObject().put("until", untilEpochSec))
+    }
+
+    suspend fun cancelAsk(id: String) {
+        call("/admin/asks/${enc(id)}/cancel", "POST", JSONObject())
+    }
 
     suspend fun approvals(): List<JSONObject> {
         val arr = call("/admin/approvals").getJSONArray("pending")

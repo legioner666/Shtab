@@ -39,13 +39,14 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "6.2"
+VERSION = "6.3"
 HOME = Path("~").expanduser()
 CONF = HOME / ".pocket_mcp_agents.json"
 ADMIN_FILE = HOME / ".pocket_mcp_admin"
 LOG = HOME / "pocket_mcp_log.md"
 TUNNEL_LOG = HOME / "mcp_logs" / "tunnel.log"
 REQ_LOG = HOME / "mcp_logs" / "requests.log"
+OWNER_DB = HOME / ".pocket_mcp_owner.sqlite"
 NOTION_KEY = HOME / ".secrets" / "notion"
 PORT = int(os.environ.get("POCKET_PORT", "8765"))
 ADMIN_PORT = int(os.environ.get("POCKET_ADMIN_PORT", "8766"))
@@ -68,7 +69,7 @@ DENY_DIRS = {".ssh", ".gnupg", ".config", ".termux", ".git", ".secrets", "__pyca
 DENY_NAMES = {".pocket_mcp_token", ".pocket_mcp_agents.json", ".pocket_mcp_admin", "pocket_mcp_log.md", ".env",
               ".netrc", ".bash_history", ".python_history", "id_rsa", "id_ed25519"}
 DENY_SUFFIX = (".key", ".pem", ".p12", ".keystore", ".jks")
-DENY_WORDS = (".pocket_mcp_limits", "token", "secret", "password", "credential")
+DENY_WORDS = (".pocket_mcp_limits", ".pocket_mcp_owner", "token", "secret", "password", "credential")
 
 _log_lock = threading.Lock()
 _conf_lock = threading.RLock()
@@ -178,11 +179,14 @@ def public_url(conf):
 
 
 # ---------------- log ----------------
+# Arguments whose text never goes to the log: only their length is written.
+SECRET_ARGS = ("query", "content", "text", "details", "result", "title", "question", "reason",
+               "recommendation", "options", "answer", "note")
 def log(agent, tool, args, ok, note=""):
     short = {}
     for k, v in args.items():
         s = str(v)
-        short[k] = f"<{len(s)} chars>" if k in ("query", "content", "text", "details", "result") else (s if len(s) < 120 else s[:117] + "...")
+        short[k] = f"<{len(s)} chars>" if k in SECRET_ARGS else (s if len(s) < 120 else s[:117] + "...")
     line = (f"- {time.strftime('%Y-%m-%d %H:%M:%S')} **{agent}** {tool} {json.dumps(short, ensure_ascii=False)} → "
             f"{'ok' if ok else 'ERROR ' + note[:200]}\n")
     with _log_lock:
@@ -648,6 +652,174 @@ def t_shtab_say(ag, text, to="Усім"):
     return f"sent to «Розмова» as {ag.author} → {to or 'Усім'}"
 
 
+
+# ---------------- «Від мене»: questions from AIs to the owner (SQLite on the phone) ----------------
+# States: open → (snoozed) → answered (owner replied) → received (AI acked) → done (AI finished) | cancelled.
+ASK_TYPES = ("decision", "confirm", "action", "clarify")
+ASK_PRIORITIES = ("high", "normal", "low")
+MAX_OPEN_ASKS = 20
+_owner_lock = threading.Lock()
+
+
+def _owner_db():
+    db = sqlite3.connect(OWNER_DB, timeout=10)
+    db.row_factory = sqlite3.Row
+    db.execute("""CREATE TABLE IF NOT EXISTS asks(
+        id TEXT PRIMARY KEY, agent TEXT NOT NULL, author TEXT, type TEXT, title TEXT, question TEXT,
+        reason TEXT, recommendation TEXT, options TEXT, priority TEXT, task_id TEXT, dedup_key TEXT,
+        status TEXT NOT NULL, snooze_until REAL, answer TEXT, note TEXT,
+        created_at REAL, answered_at REAL, received_at REAL, done_at REAL)""")
+    db.execute("CREATE INDEX IF NOT EXISTS asks_agent ON asks(agent, status)")
+    try:
+        os.chmod(OWNER_DB, 0o600)
+    except OSError:
+        pass
+    return db
+
+
+def _clip(v, n):
+    return str(v or "").strip()[:n]
+
+
+def _ask_json(r, now=None):
+    now = now or time.time()
+    status = r["status"]
+    if status == "snoozed" and (r["snooze_until"] or 0) <= now:
+        status = "open"  # snooze is over: it is waiting again
+    return {"id": r["id"], "agent": r["agent"], "author": r["author"], "type": r["type"], "title": r["title"],
+            "question": r["question"], "reason": r["reason"], "recommendation": r["recommendation"],
+            "options": json.loads(r["options"] or "[]"), "priority": r["priority"], "task_id": r["task_id"],
+            "status": status, "snooze_until": r["snooze_until"], "answer": r["answer"], "note": r["note"],
+            "created_at": r["created_at"], "answered_at": r["answered_at"], "received_at": r["received_at"],
+            "done_at": r["done_at"]}
+
+
+def t_shtab_ask_owner(ag, question, title="", type="decision", reason="", recommendation="", options=None,
+                      priority="normal", task_id="", dedup_key=""):
+    _need_shtab(ag)
+    if type not in ASK_TYPES:
+        raise ValueError(f"type must be one of {ASK_TYPES}")
+    if priority not in ASK_PRIORITIES:
+        raise ValueError(f"priority must be one of {ASK_PRIORITIES}")
+    question = _clip(question, 2000)
+    if not question:
+        raise ValueError("question is empty")
+    if not isinstance(options or [], list) or len(options or []) > 6:
+        raise ValueError("options: a list of up to 6 short answers")
+    opts = [_clip(o, 60) for o in (options or []) if _clip(o, 60)]
+    dedup_key = _clip(dedup_key, 100)
+    with _owner_lock:
+        db = _owner_db()
+        try:
+            with db:
+                if dedup_key:
+                    old = db.execute("SELECT id, status FROM asks WHERE agent=? AND dedup_key=? AND status IN "
+                                     "('open','snoozed','answered') ORDER BY created_at DESC LIMIT 1",
+                                     (ag.name, dedup_key)).fetchone()
+                    if old:
+                        return f"already asked: id={old['id']} ({old['status']}). Check shtab_owner_answers."
+                n = db.execute("SELECT COUNT(*) FROM asks WHERE agent=? AND status IN ('open','snoozed')",
+                               (ag.name,)).fetchone()[0]
+                if n >= MAX_OPEN_ASKS:
+                    raise ValueError(f"you already have {n} unanswered questions; wait for answers")
+                key = secrets.token_hex(8)
+                db.execute("INSERT INTO asks(id, agent, author, type, title, question, reason, recommendation, options,"
+                           " priority, task_id, dedup_key, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (key, ag.name, ag.author, type, _clip(title, 120), question, _clip(reason, 1000),
+                            _clip(recommendation, 500), json.dumps(opts, ensure_ascii=False), priority,
+                            _clip(task_id, 40), dedup_key, "open", time.time()))
+        finally:
+            db.close()
+    return (f"asked the owner: id={key}. Continue with other independent work; check shtab_owner_answers "
+            "later and confirm with shtab_ack_answer.")
+
+
+def t_shtab_owner_answers(ag, include_received=False):
+    _need_shtab(ag)
+    states = ("answered", "received") if include_received else ("answered",)
+    with _owner_lock:
+        db = _owner_db()
+        try:
+            rows = db.execute(f"SELECT * FROM asks WHERE agent=? AND status IN ({','.join('?' * len(states))}) "
+                              "ORDER BY answered_at", (ag.name, *states)).fetchall()
+            waiting = db.execute("SELECT COUNT(*) FROM asks WHERE agent=? AND status IN ('open','snoozed')",
+                                 (ag.name,)).fetchone()[0]
+        finally:
+            db.close()
+    out = [{"id": r["id"], "title": r["title"], "question": r["question"], "answer": r["answer"],
+            "task_id": r["task_id"], "status": r["status"]} for r in rows]
+    return json.dumps({"answers": out, "still_waiting": waiting}, ensure_ascii=False, indent=1)
+
+
+def t_shtab_ack_answer(ag, id, done=False, note=""):
+    _need_shtab(ag)
+    with _owner_lock:
+        db = _owner_db()
+        try:
+            with db:
+                r = db.execute("SELECT status FROM asks WHERE id=? AND agent=?", (str(id), ag.name)).fetchone()
+                if not r:  # someone else's question looks exactly like a missing one
+                    raise ValueError(f"no question {id} of yours")
+                if r["status"] not in ("answered", "received"):
+                    raise ValueError(f"question {id} is {r['status']}, not answered yet")
+                now = time.time()
+                if done:
+                    db.execute("UPDATE asks SET status='done', done_at=?, received_at=COALESCE(received_at, ?), "
+                               "note=? WHERE id=?", (now, now, _clip(note, 500), str(id)))
+                else:
+                    db.execute("UPDATE asks SET status='received', received_at=? WHERE id=?", (now, str(id)))
+        finally:
+            db.close()
+    return f"question {id}: {'done' if done else 'answer received'}"
+
+
+def owner_inbox():
+    now = time.time()
+    with _owner_lock:
+        db = _owner_db()
+        try:
+            rows = db.execute("SELECT * FROM asks WHERE status!='cancelled' OR created_at > ? ORDER BY created_at DESC "
+                              "LIMIT 300", (now - 30 * 86400,)).fetchall()
+        finally:
+            db.close()
+    return [_ask_json(r, now) for r in rows]
+
+
+def owner_decide(key, action, body):
+    with _owner_lock:
+        db = _owner_db()
+        try:
+            with db:
+                r = db.execute("SELECT * FROM asks WHERE id=?", (key,)).fetchone()
+                if not r:
+                    raise LookupError("звернення не знайдено")
+                state = _ask_json(r)["status"]
+                now = time.time()
+                if action == "answer":
+                    answer = _clip((body or {}).get("answer"), 2000)
+                    if not answer:
+                        raise ValueError("порожня відповідь")
+                    if state not in ("open", "snoozed", "answered"):
+                        raise ValueError("на це звернення вже відповіли")
+                    db.execute("UPDATE asks SET status='answered', answer=?, answered_at=?, snooze_until=NULL "
+                               "WHERE id=?", (answer, now, key))
+                elif action == "snooze":
+                    until = float((body or {}).get("until", 0))
+                    if state not in ("open", "snoozed") or until <= now:
+                        raise ValueError("відкласти можна лише невирішене і на майбутній час")
+                    db.execute("UPDATE asks SET status='snoozed', snooze_until=? WHERE id=?", (until, key))
+                elif action == "cancel":
+                    if state in ("done", "cancelled"):
+                        raise ValueError("уже закрито")
+                    db.execute("UPDATE asks SET status='cancelled', done_at=? WHERE id=?", (now, key))
+                else:
+                    raise LookupError("невідома дія")
+                r = db.execute("SELECT * FROM asks WHERE id=?", (key,)).fetchone()
+        finally:
+            db.close()
+    log("owner", f"ask_{action}", {"id": key}, True)
+    return _ask_json(r)
+
 # ---------------- tool table ----------------
 def _s(props, req):
     return {"type": "object", "properties": props, "required": req}
@@ -702,6 +874,21 @@ TOOLS = {
                           _s({"task_id": STR, "status": EN(AI_STATUSES), "result": STR}, ["task_id", "status"]), S),
     "shtab_chat": (t_shtab_chat, "Read the latest messages of «Розмова» — the shared chat of the owner, Pocket AGI, "
                    "Claude and GPT.", _s({"limit": {"type": "integer"}}, []), S),
+    "shtab_ask_owner": (t_shtab_ask_owner, "Ask the owner something only they can decide. It appears as a card in "
+                        "«Штаб» → «Від мене». type: decision / confirm / action / clarify. Give a clear question, why "
+                        "you ask (reason), your recommendation and up to 6 short options. Use dedup_key so the same "
+                        "question is never asked twice. Then continue other independent work. An answer here grants no "
+                        "file rights: protected actions still go through the owner's approval queue.",
+                        _s({"question": STR, "title": STR, "type": EN(list(ASK_TYPES)), "reason": STR,
+                            "recommendation": STR, "options": {"type": "array", "items": STR},
+                            "priority": EN(list(ASK_PRIORITIES)), "task_id": STR, "dedup_key": STR},
+                           ["question"]), S),
+    "shtab_owner_answers": (t_shtab_owner_answers, "Get the owner's answers to YOUR questions that you have not "
+                            "confirmed yet (plus how many still wait). Call at the start of a session and before "
+                            "switching tasks.", _s({"include_received": {"type": "boolean"}}, []), S),
+    "shtab_ack_answer": (t_shtab_ack_answer, "Confirm you received the owner's answer (the owner sees it), and later "
+                         "with done=true when the work it unblocked is finished.",
+                         _s({"id": STR, "done": {"type": "boolean"}, "note": STR}, ["id"]), S),
     "shtab_say": (t_shtab_say, "Write a message to «Розмова» under your own name.",
                   _s({"text": STR, "to": EN(["Усім", "Власник", "Pocket AGI", "Claude", "GPT"])}, ["text"]), S),
 }
@@ -806,7 +993,9 @@ def handle_rpc(ag, msg):
                   "serverInfo": {"name": "pocket-agi", "version": VERSION},
                   "instructions": "Access to the owner's phone (Pocket AGI) and, if allowed, «Штаб» tasks and chat. "
                                   "Call list_roots first. Never move, trash or overwrite without the owner's request. "
-                                  "Every call is logged."}
+                                  "If you have «Штаб» access: call shtab_owner_answers at the start of a session and "
+                                  "before switching tasks, confirm each answer with shtab_ack_answer, and ask the owner "
+                                  "via shtab_ask_owner instead of waiting idle. Every call is logged."}
     elif method == "ping":
         result = {}
     elif method == "tools/list":
@@ -815,7 +1004,7 @@ def handle_rpc(ag, msg):
         name, args = params.get("name"), params.get("arguments") or {}
         if name not in tools:
             return err(-32602, f"unknown tool {name}")
-        if tools[name][3] == W or name in ("shtab_new_task", "shtab_update_task", "shtab_say"):
+        if tools[name][3] == W or name in ("shtab_new_task", "shtab_update_task", "shtab_say", "shtab_ask_owner"):
             try:
                 reserve_action(ag)
             except (ValueError, sqlite3.Error) as exc:
@@ -1016,6 +1205,16 @@ def admin(method, path, body):
             return {"public_url": public_url(conf)}
         if method == "GET" and parts == ["agents"]:
             return {"agents": [agent_json(conf, n, a) for n, a in agents.items()], "public_url": public_url(conf)}
+        if method == "GET" and parts == ["inbox"]:
+            asks = owner_inbox()
+            with _pending_lock:
+                pending = len(_pending)
+            open_n = sum(a["status"] == "open" for a in asks)
+            return {"asks": asks, "counts": {"open": open_n + pending, "snoozed": sum(a["status"] == "snoozed" for a in asks),
+                                              "resolved": sum(a["status"] in ("answered", "received", "done", "cancelled")
+                                                              for a in asks), "approvals": pending}}
+        if method == "POST" and len(parts) == 3 and parts[0] == "asks" and re.fullmatch(r"[a-f0-9]{16}", parts[1]):
+            return owner_decide(parts[1], parts[2], body)
         if method == "GET" and parts == ["approvals"]:
             with _pending_lock:
                 return {"pending": [{"id": key, "agent": ag.name, "tool": name,

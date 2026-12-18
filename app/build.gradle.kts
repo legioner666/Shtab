@@ -11,8 +11,8 @@ android {
         applicationId = "app.shtab"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.4.0"
+        versionCode = 5
+        versionName = "0.5.0"
     }
     // Спільний ключ підпису: збірки звідси і з GitHub Actions оновлюють одна одну без перевстановлення.
     signingConfigs {

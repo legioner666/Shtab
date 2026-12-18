@@ -80,6 +80,8 @@ class OwnerAlerts(context: Context, params: WorkerParameters) : CoroutineWorker(
                 }
             }
             checkSource(4, "Є новий запит на підтвердження") { bridge.pendingIds() }
+            // нові звернення ШІ і ті, у яких закінчився час «відкласти»
+            checkSource(5, "ШІ чекає твого рішення у «Від мене»") { bridge.openAskIds() }
         }
         return Result.success()
     }
