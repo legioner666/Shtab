@@ -96,6 +96,7 @@ def load_conf():
         a.setdefault("author", default_author(n))
         a.setdefault("read", [])
         a.setdefault("write", [])
+        a.setdefault("hourly_limit", 60)
     return conf
 
 
@@ -609,9 +610,15 @@ def handle_rpc(ag, msg):
         name, args = params.get("name"), params.get("arguments") or {}
         if name not in tools:
             return err(-32602, f"unknown tool {name}")
-        try:
-            if tools[name][3] == W or name in ("shtab_new_task", "shtab_update_task", "shtab_say"):
+        if tools[name][3] == W or name in ("shtab_new_task", "shtab_update_task", "shtab_say"):
+            try:
                 reserve_action(ag)
+            except (ValueError, sqlite3.Error) as exc:
+                reason = str(exc) if isinstance(exc, ValueError) else "action counter unavailable"
+                log(ag.name, name, {}, False, reason)
+                return {"jsonrpc": "2.0", "id": mid, "result": {
+                    "content": [{"type": "text", "text": "Error: " + reason}], "isError": True}}
+        try:
             text, ok = tools[name][0](ag, **args), True
         except TypeError as e:
             text, ok = f"Error: bad arguments ({e})", False
@@ -699,7 +706,9 @@ def _ensure_dirs(dirs):
 
 def agent_json(conf, n, a):
     pub = public_url(conf)
-    return {"hourly_limit": a.get("hourly_limit", 60), "name": n, "author": a["author"], "enabled": a["enabled"], "shtab": a["shtab"],
+    # Only expose explicitly public settings; never spread the config or token.
+    options = {k: a[k] for k in ("expires", "approval", "hourly_limit") if k in a and a[k] is not None}
+    return {**options, "name": n, "author": a["author"], "enabled": a["enabled"], "shtab": a["shtab"],
             "read": a["read"], "write": a["write"], "url": f"{pub}/{a['token']}/mcp" if pub else ""}
 
 
@@ -755,11 +764,11 @@ def admin(method, path, body):
                     if k in b:
                         a[k] = _clean_dirs(b[k])
                         _ensure_dirs(a[k])
-                if "hourly_limit" in b:
-                    a["hourly_limit"] = validate_limit(b["hourly_limit"])
                 for k in ("shtab", "enabled"):
                     if k in b:
                         a[k] = bool(b[k])
+                if "hourly_limit" in b:
+                    a["hourly_limit"] = validate_limit(b["hourly_limit"])
                 if str(b.get("author", "")).strip():
                     a["author"] = str(b["author"]).strip()[:40]
                 save_conf(conf)
