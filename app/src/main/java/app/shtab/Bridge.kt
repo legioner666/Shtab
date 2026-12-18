@@ -118,6 +118,8 @@ class Bridge(context: Context) {
         call("/admin/agents/${enc(name)}/delete", "POST", JSONObject())
     }
 
+    suspend fun panic(): Int = call("/admin/panic", "POST", JSONObject()).getInt("disabled")
+
     suspend fun log(): List<String> = list(call("/admin/log").optJSONArray("lines"))
 
     suspend fun setPublicUrl(url: String): String =
