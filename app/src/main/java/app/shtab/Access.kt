@@ -83,6 +83,28 @@ fun AccessScreen(bridge: Bridge, snack: SnackbarHostState) {
         Header("Доступи", "Хто з ШІ що бачить на цьому телефоні") {
             IconButton(onClick = { load() }) { Icon(Icons.Filled.Refresh, "Оновити", tint = Gold) }
         }
+        var stopping by remember { mutableStateOf(false) }
+        Button(
+            enabled = !stopping,
+            modifier = Modifier.fillMaxWidth().padding(12.dp, 6.dp).heightIn(min = 56.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB91C1C), contentColor = Color.White),
+            onClick = {
+                stopping = true
+                scope.launch {
+                    val message = try {
+                        val count = bridge.panic()
+                        agents = agents.map { it.copy(enabled = false) }
+                        "Доступ закрито для всіх. Вимкнено ШІ — $count"
+                    } catch (e: Exception) {
+                        e.message ?: "Не вдалося вимкнути ШІ"
+                    } finally {
+                        stopping = false
+                        load()
+                    }
+                    snack.showSnackbar(message)
+                }
+            },
+        ) { Text(if (stopping) "Вимикаю…" else "Вимкнути всіх", fontWeight = FontWeight.Bold) }
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Gold)
         error?.let {
             ErrorBox(it)
@@ -256,12 +278,19 @@ private fun AddAgentDialog(onDismiss: () -> Unit, onAdd: (String, String, List<S
                     PRESETS.forEach { p ->
                         FilterChip(preset == p, {
                             preset = p; name = p.name; author = p.author
-                            read = if (p.name.isBlank()) AI_DIR else "$AI_DIR/${p.name}"
+                            read = if (p.name.isBlank()) "" else "$AI_DIR/${p.name}"
+                            write = ""; shtab = false
                         }, { Text(p.label) }, Modifier.padding(end = 6.dp))
                     }
                 }
                 OutlinedTextField(
-                    name, { name = it.lowercase().trim() }, label = { Text("Ім'я (латиницею)") }, singleLine = true,
+                    name, {
+                        val next = it.lowercase().trim()
+                        if (read == "$AI_DIR/$name" || (name.isBlank() && read.isBlank())) {
+                            read = if (next.isBlank()) "" else "$AI_DIR/$next"
+                        }
+                        name = next
+                    }, label = { Text("Ім'я (латиницею)") }, singleLine = true,
                     modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
                 )
                 OutlinedTextField(

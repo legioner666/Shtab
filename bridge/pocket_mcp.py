@@ -81,6 +81,7 @@ def save_conf(conf):
     tmp.write_text(json.dumps(conf, indent=2, ensure_ascii=False))
     os.chmod(tmp, 0o600)
     tmp.replace(CONF)
+    _cache["mtime"] = None
 
 
 def load_conf():
@@ -88,7 +89,7 @@ def load_conf():
         if not CONF.exists():
             old = HOME / ".pocket_mcp_token"  # keep the link from earlier versions working
             token = old.read_text().strip() if old.exists() else secrets.token_urlsafe(24)
-            save_conf({"agents": {"claude": {"token": token, "read": ["~/pocket-agi"], "write": [AI_DIR]}}})
+            save_conf({"agents": {"claude": {"token": token, "read": [AI_DIR + "/claude"], "write": []}}})
         conf = json.loads(CONF.read_text())
     for n, a in conf["agents"].items():
         a.setdefault("enabled", True)
@@ -635,10 +636,20 @@ class MCP(Base):
         except Exception:
             return self._send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
         if isinstance(msg, list):
-            out = [r for r in (handle_rpc(ag, m) for m in msg if isinstance(m, dict)) if r is not None]
+            out = []
+            for item in msg:
+                if not isinstance(item, dict):
+                    continue
+                if self._agent() is not ag:
+                    return self._send(404)
+                reply = handle_rpc(ag, item)
+                if reply is not None:
+                    out.append(reply)
             return self._send(200, out) if out else self._send(202)
         if not isinstance(msg, dict):
             return self._send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid"}})
+        if self._agent() is not ag:
+            return self._send(404)
         r = handle_rpc(ag, msg)
         return self._send(200, r) if r is not None else self._send(202)
 
@@ -685,6 +696,13 @@ def admin(method, path, body):
         if method == "GET" and parts == ["status"]:
             return {"version": VERSION, "public_url": public_url(conf), "public_url_fixed": bool(conf.get("public_url")),
                     "agents": len(agents), "notion_key": NOTION_KEY.exists()}
+        if method == "POST" and parts == ["panic"]:
+            count = sum(bool(a["enabled"]) for a in agents.values())
+            for agent in agents.values():
+                agent["enabled"] = False
+            save_conf(conf)
+            log("admin", "panic", {"disabled": count}, True)
+            return {"disabled": count}
         if method == "POST" and parts == ["public_url"]:
             url = str((body or {}).get("url", "")).strip().rstrip("/")
             if url and not url.startswith("https://"):
@@ -710,7 +728,7 @@ def admin(method, path, body):
                 raise ValueError("ім'я: латинські літери, цифри, - або _, до 32 символів")
             if name in agents:
                 raise ValueError(f"«{name}» вже є")
-            agents[name] = {"token": secrets.token_urlsafe(24), "read": _clean_dirs(b.get("read", [AI_DIR])),
+            agents[name] = {"token": secrets.token_urlsafe(24), "read": _clean_dirs(b.get("read", [f"{AI_DIR}/{name}"])),
                             "write": _clean_dirs(b.get("write", [])), "shtab": bool(b.get("shtab", False)),
                             "enabled": True, "author": str(b.get("author") or default_author(name)).strip()[:40]}
             _ensure_dirs(agents[name]["read"] + agents[name]["write"])
@@ -792,7 +810,7 @@ def main(argv):
         print(f"Код для «Штабу» (вкладка «Доступи»): {admin_token()}\nНікому його не пересилай.")
     elif cmd == "add" and len(argv) > 1:
         try:
-            a = admin("POST", "/admin/agents", {"name": argv[1], "read": _opt(argv, "--read") or [AI_DIR],
+            a = admin("POST", "/admin/agents", {"name": argv[1], "read": _opt(argv, "--read") or [f"{AI_DIR}/{argv[1].lower().strip()}"],
                                                 "write": _opt(argv, "--write") or [], "shtab": "--shtab" in argv})
         except Exception as e:
             sys.exit(str(e))

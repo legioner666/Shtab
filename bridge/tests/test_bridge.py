@@ -176,5 +176,24 @@ class BridgeTest(unittest.TestCase):
         self.assertFalse(any("secret_TEST" in l for l in r["lines"]))
 
 
+    def test_panic(self):
+        self.admin("/agents", {"name": "second", "read": []})
+        self.addCleanup(self.admin, "/agents/second/delete", {})
+        self.addCleanup(self.admin, "/agents/claude", {"enabled": True})
+        tokens = ["CL", self.token_of("second")]
+        self.assertEqual(self.admin("/panic", {}, "bad")[0], 403)
+        self.assertEqual(self.http(self.mp, "/admin/panic", {})[0], 404)
+        for token in tokens:
+            self.assertIn("list_roots", self.tools(token))
+        self.assertEqual(self.admin("/panic", {}), (200, {"disabled": 2}))
+        self.assertEqual(self.admin("/panic", {})[1]["disabled"], 0)
+        for token in tokens:
+            self.assertEqual(self.http(self.mp, f"/{token}/mcp", {})[0], 404)
+        self.assertFalse(any(a["enabled"] for a in self.admin("/agents")[1]["agents"]))
+        self.assertIn("panic", self.admin("/log")[1]["lines"][0])
+        self.admin("/agents/claude", {"enabled": True})
+        self.assertIn("write_file", self.tools("CL"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
