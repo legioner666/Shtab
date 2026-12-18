@@ -261,7 +261,17 @@ class BridgeTest(unittest.TestCase):
         args = {"path": str(ai), "content": payload}
         write, read = "write_file_base64", "read_file_base64"
         self.assertFalse(self.tool("CL", write, args)[1])
-        self.assertEqual(self.tool("CL", read, {"path": str(ai)})[0], payload)
+        got, offset = b"", 0
+        while True:
+            part = json.loads(self.tool("CL", read, {"path": str(ai), "offset": offset, "length": 1024 * 1024})[0])
+            self.assertLessEqual(part["length"], 1024 * 1024)
+            got += base64.b64decode(part["data"])
+            offset += part["length"]
+            if not part["more"]:
+                break
+        self.assertEqual(got, data)
+        self.assertEqual(json.loads(self.tool("CL", read, {"path": str(ai)})[0])["length"], 256 * 1024)
+        self.assertTrue(self.tool("CL", read, {"path": str(ai), "length": 2 * 1024 * 1024})[1])
         self.assertTrue(self.tool("CL", write, args)[1])
         self.assertTrue(self.tool("CL", write, dict(args, content="!!", mode="overwrite"))[1])
         large = base64.b64encode(data + b"!").decode()

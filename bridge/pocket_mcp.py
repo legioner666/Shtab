@@ -39,7 +39,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "6.1"
+VERSION = "6.2"
 HOME = Path("~").expanduser()
 CONF = HOME / ".pocket_mcp_agents.json"
 ADMIN_FILE = HOME / ".pocket_mcp_admin"
@@ -353,15 +353,25 @@ def t_write_file(ag, path, content, mode="create"):
     return f"{mode}: {p} ({len(data)} B)"
 
 
-def t_read_file_base64(ag, path):
+CHUNK_DEFAULT, CHUNK_MAX = 256 * 1024, 1024 * 1024
+
+
+def t_read_file_base64(ag, path, offset=0, length=CHUNK_DEFAULT):
+    """Read a binary file in chunks: a whole 5 MiB file at once would overflow any AI's context."""
     p = readable(ag, path)
     if not p.is_file():
         raise ValueError("regular file required")
-    with p.open("rb") as stream:
-        data = stream.read(MAX_BINARY + 1)
-    if len(data) > MAX_BINARY:
+    size = p.stat().st_size
+    if size > MAX_BINARY:
         raise ValueError("file exceeds 5 MiB")
-    return base64.b64encode(data).decode("ascii")
+    offset, length = int(offset), int(length)
+    if offset < 0 or not 1 <= length <= CHUNK_MAX:
+        raise ValueError(f"offset >= 0, length 1..{CHUNK_MAX}")
+    with p.open("rb") as stream:
+        stream.seek(offset)
+        data = stream.read(length)
+    return json.dumps({"size": size, "offset": offset, "length": len(data),
+                       "more": offset + len(data) < size, "data": base64.b64encode(data).decode("ascii")})
 
 
 def t_write_file_base64(ag, path, content, mode="create"):
@@ -669,8 +679,10 @@ TOOLS = {
                    "overwrite (saves old version as .bak), append.",
                    _s({"path": STR, "content": STR, "mode": EN(["create", "overwrite", "append"])},
                       ["path", "content"]), W),
-    "read_file_base64": (t_read_file_base64, "Read up to 5 MiB as standard Base64.",
-                         _s({"path": STR}, ["path"]), R),
+    "read_file_base64": (t_read_file_base64, "Read a binary file (up to 5 MiB) as standard Base64 in chunks: "
+                         "returns JSON {size, offset, length, more, data}. Default chunk 256 KiB, max 1 MiB; "
+                         "call again with the next offset while more is true.",
+                         _s({"path": STR, "offset": {"type": "integer"}, "length": {"type": "integer"}}, ["path"]), R),
     "write_file_base64": (t_write_file_base64, "Write standard Base64 (5 MiB decoded); overwrite keeps a backup.",
                           _s({"path": STR, "content": STR, "mode": EN(["create", "overwrite"])},
                              ["path", "content"]), W),

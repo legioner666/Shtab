@@ -245,10 +245,7 @@ private fun AgentCard(
                 }
                 Switch(a.enabled, onEnabled, colors = SwitchDefaults.colors(checkedTrackColor = Gold, checkedThumbColor = Ink))
             }
-            if (a.expires.isNotBlank()) Text("Доступ до ${a.expires}".let {
-                runCatching { "Доступ до " + java.time.OffsetDateTime.parse(a.expires).atZoneSameInstant(java.time.ZoneId.systemDefault())
-                    .format(java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm")) }.getOrDefault(it)
-            }, color = Warn, fontSize = 12.sp)
+            if (a.expires.isNotBlank()) Text(expiryText(a.expires), color = Warn, fontSize = 12.sp)
             if (!a.enabled) Text("Вимкнено: посилання зараз не працює.", fontSize = 12.sp, color = Warn)
             Text(
                 "Читає: " + (a.read.map(::shortDir).joinToString(", ").ifBlank { "нічого" }),
@@ -419,7 +416,7 @@ private fun ApprovalDialog(bridge: Bridge, close: () -> Unit) {
                         val id = row.getString("id")
                         Text(row.getString("agent") + " · " + row.getString("tool"), color = Gold)
                         Text(row.getString("root"), fontSize = 12.sp)
-                        Text(row.getJSONObject("arguments").toString(2), fontSize = 13.sp)
+                        Text(approvalArgs(row.getJSONObject("arguments")), fontSize = 13.sp)
                         Row {
                             TextButton({ reload(id, false) }, enabled = !busy) { Text("Відхилити") }
                             Button({ reload(id, true) }, enabled = !busy) { Text("Схвалити") }
@@ -531,3 +528,20 @@ private fun BridgePairing(bridge: Bridge, snack: SnackbarHostState, done: () -> 
         }
     }
 }
+
+/** Коротко для вікна підтверджень: шляхи й назви повністю, вміст файлу — лише розміром і початком. */
+fun approvalArgs(args: org.json.JSONObject): String = args.keys().asSequence().joinToString("\n") { k ->
+    val v = args.opt(k)?.toString() ?: ""
+    when {
+        k == "content" && v.length > 300 -> "$k: ${v.length} символів — «${v.take(300)}…»"
+        v.length > 500 -> "$k: ${v.take(500)}…"
+        else -> "$k: $v"
+    }
+}
+
+fun expiryText(expires: String): String = runCatching {
+    val end = java.time.OffsetDateTime.parse(expires)
+    val local = end.atZoneSameInstant(java.time.ZoneId.systemDefault())
+        .format(java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm"))
+    if (end.toInstant().isBefore(java.time.Instant.now())) "Термін минув $local — посилання не працює" else "Доступ до $local"
+}.getOrDefault("Доступ до $expires")

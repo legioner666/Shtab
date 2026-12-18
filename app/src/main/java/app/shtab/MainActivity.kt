@@ -667,7 +667,7 @@ fun SettingsScreen(hub: Hub, snack: SnackbarHostState, done: () -> Unit) {
     }
 }
 
-object BuildConfigCompat { const val version = "0.3.0" }
+object BuildConfigCompat { const val version = "0.4.0" }
 
 @Composable
 fun ErrorBox(msg: String) {
