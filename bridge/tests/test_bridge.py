@@ -253,6 +253,26 @@ class BridgeTest(unittest.TestCase):
     def test_07_claude_without_shtab(self):
         self.assertNotIn("shtab_chat", self.tools("CL"))
 
+    def test_binary(self):
+        import base64
+        ai = self.home / "AI" / "sample.apk"
+        data = bytes(range(256)) * (5 * 4096)
+        payload = base64.b64encode(data).decode()
+        args = {"path": str(ai), "content": payload}
+        write, read = "write_file_base64", "read_file_base64"
+        self.assertFalse(self.tool("CL", write, args)[1])
+        self.assertEqual(self.tool("CL", read, {"path": str(ai)})[0], payload)
+        self.assertTrue(self.tool("CL", write, args)[1])
+        self.assertTrue(self.tool("CL", write, dict(args, content="!!", mode="overwrite"))[1])
+        large = base64.b64encode(data + b"!").decode()
+        self.assertTrue(self.tool("CL", write, dict(args, content=large, mode="overwrite"))[1])
+        self.assertFalse(self.tool("CL", write, dict(args, content="AA==", mode="overwrite"))[1])
+        self.assertEqual(ai.read_bytes(), b"\0")
+        self.assertEqual(ai.with_name(ai.name + ".bak").read_bytes(), data)
+        self.assertTrue(self.tool("CL", write, {"path": "core.py", "content": "AA=="})[1])
+        self.assertTrue(self.tool("CL", read, {"path": str(self.home / ".secrets/notion")})[1])
+        self.assertNotIn(payload[:80], str(self.admin("/log")))
+
     def test_08_bad_admin_input(self):
         self.assertEqual(self.admin("/agents", {"name": "Bad Name"})[0], 400)
         self.assertEqual(self.admin("/agents", {"name": "x", "read": ["/"]})[0], 400)
