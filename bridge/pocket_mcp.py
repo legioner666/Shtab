@@ -709,6 +709,17 @@ def _ask_json(r, now=None):
             "done_at": r["done_at"], "fetched_at": r["fetched_at"]}
 
 
+def _insert_ask(db, ag, question, title, type, reason, recommendation, opts, priority, task_id, dedup_key):
+    key = secrets.token_hex(8)
+    db.execute("INSERT INTO asks(id, agent_id, agent, author, type, title, question, reason, recommendation,"
+               " options, priority, task_id, dedup_key, status, created_at)"
+               " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+               (key, ag.id, ag.name, ag.author, type, _clip(title, 120), question, _clip(reason, 1000),
+                _clip(recommendation, 500), json.dumps(opts, ensure_ascii=False), priority,
+                _clip(task_id, 40), dedup_key, "open", time.time()))
+    return key
+
+
 def t_shtab_ask_owner(ag, question, title="", type="decision", reason="", recommendation="", options=None,
                       priority="normal", task_id="", dedup_key=""):
     _need_shtab(ag)
@@ -739,13 +750,8 @@ def t_shtab_ask_owner(ag, question, title="", type="decision", reason="", recomm
                                (ag.id,)).fetchone()[0]
                 if n >= MAX_OPEN_ASKS:
                     raise ValueError(f"you already have {n} unanswered questions; wait for answers")
-                key = secrets.token_hex(8)
-                db.execute("INSERT INTO asks(id, agent_id, agent, author, type, title, question, reason, recommendation,"
-                           " options, priority, task_id, dedup_key, status, created_at)"
-                           " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                           (key, ag.id, ag.name, ag.author, type, _clip(title, 120), question, _clip(reason, 1000),
-                            _clip(recommendation, 500), json.dumps(opts, ensure_ascii=False), priority,
-                            _clip(task_id, 40), dedup_key, "open", time.time()))
+                key = _insert_ask(db, ag, question, title, type, reason, recommendation,
+                                  opts, priority, task_id, dedup_key)
         finally:
             db.close()
     return (f"asked the owner: id={key}. Continue with other independent work; check shtab_owner_answers "
