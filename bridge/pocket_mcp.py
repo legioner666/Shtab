@@ -697,7 +697,9 @@ def _ensure_dirs(dirs):
 
 def agent_json(conf, n, a):
     pub = public_url(conf)
-    return {"expires": a.get("expires") or "", "name": n, "author": a["author"], "enabled": a["enabled"], "shtab": a["shtab"],
+    # Only expose explicitly public settings; never spread the config or token.
+    options = {k: a[k] for k in ("expires", "approval", "hourly_limit") if k in a and a[k] is not None}
+    return {**options, "name": n, "author": a["author"], "enabled": a["enabled"], "shtab": a["shtab"],
             "read": a["read"], "write": a["write"], "url": f"{pub}/{a['token']}/mcp" if pub else ""}
 
 
@@ -733,14 +735,14 @@ def admin(method, path, body):
             name = str(b.get("name", "")).strip().lower()
             if not NAME_RE.match(name):
                 raise ValueError("ім'я: латинські літери, цифри, - або _, до 32 символів")
+            expiry(b.get("expires"))
             if name in agents:
                 raise ValueError(f"«{name}» вже є")
             agents[name] = {"token": secrets.token_urlsafe(24), "read": _clean_dirs(b.get("read", [AI_DIR])),
                             "write": _clean_dirs(b.get("write", [])), "shtab": bool(b.get("shtab", False)),
                             "enabled": True, "author": str(b.get("author") or default_author(name)).strip()[:40]}
-            expiry(b.get("expires"))
-            agents[name]["expires"] = b.get("expires")
             _ensure_dirs(agents[name]["read"] + agents[name]["write"])
+            agents[name]["expires"] = b.get("expires")
             save_conf(conf)
             return agent_json(conf, name, agents[name])
         if len(parts) >= 2 and parts[0] == "agents":

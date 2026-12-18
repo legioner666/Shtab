@@ -107,6 +107,19 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertTrue(s["notion_key"])
 
+    def test_expiry(self):
+        from datetime import datetime, timezone
+        path = "/agents/claude"
+        self.addCleanup(self.admin, path, {"expires": ""})
+        self.assertEqual(self.admin(path, {"expires": "2027-01-01T10:00"})[0], 400)
+        end = datetime.fromtimestamp(time.time() + 1, timezone.utc).isoformat()
+        self.assertEqual(self.admin(path, {"expires": end})[1]["expires"], end)
+        self.assertIn("read_file", self.tools("CL"))
+        time.sleep(1.05)
+        self.assertEqual(self.http(self.mp, "/CL/mcp", {})[0], 404)
+        self.admin(path, {"expires": ""})
+        self.assertIn("read_file", self.tools("CL"))
+
     def test_02_admin_not_on_mcp_port(self):
         st, _ = self.http(self.mp, "/admin/status", headers={"X-Admin-Token": self.code})
         self.assertEqual(st, 404)
@@ -175,19 +188,6 @@ class BridgeTest(unittest.TestCase):
         self.assertTrue(any("**claude**" in l for l in r["lines"]))
         self.assertFalse(any("secret_TEST" in l for l in r["lines"]))
 
-
-    def test_expiry(self):
-        from datetime import datetime, timezone
-        path = "/agents/claude"
-        self.addCleanup(self.admin, path, {"expires": ""})
-        self.assertEqual(self.admin(path, {"expires": "2027-01-01T10:00"})[0], 400)
-        end = datetime.fromtimestamp(time.time() + 1, timezone.utc).isoformat()
-        self.assertEqual(self.admin(path, {"expires": end})[1]["expires"], end)
-        self.assertIn("read_file", self.tools("CL"))
-        time.sleep(1.05)
-        self.assertEqual(self.http(self.mp, "/CL/mcp", {})[0], 404)
-        self.admin(path, {"expires": ""})
-        self.assertIn("read_file", self.tools("CL"))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

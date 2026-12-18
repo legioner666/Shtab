@@ -212,7 +212,7 @@ private fun AgentCard(
                 }
                 Switch(a.enabled, onEnabled, colors = SwitchDefaults.colors(checkedTrackColor = Gold, checkedThumbColor = Ink))
             }
-            if (a.expires.isNotBlank()) Text("Доступ до ${hhmm(a.expires)} UTC".let {
+            if (a.expires.isNotBlank()) Text("Доступ до ${a.expires}".let {
                 runCatching { "Доступ до " + java.time.OffsetDateTime.parse(a.expires).atZoneSameInstant(java.time.ZoneId.systemDefault())
                     .format(java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm")) }.getOrDefault(it)
             }, color = Warn, fontSize = 12.sp)
