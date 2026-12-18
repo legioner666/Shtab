@@ -548,6 +548,26 @@ class BridgeTest(unittest.TestCase):
         self.assertIn(key, self.tool("CL", "shtab_owner_answers")[0])
 
 
+    def test_memory_separate_process(self):
+        def local(code):
+            return subprocess.check_output(
+                [sys.executable, "-c", "import shi_memory as m;" + code],
+                cwd=BRIDGE.parent, env=self.env, text=True)
+        proposal = dict(new_facts=[], events=[], lessons=[], decisions=[
+            dict(kind="decision", importance=2, content="Повторити тест", reason="Перевірка")])
+        local(f'm.after_task({json.dumps(proposal)!r}, "cycle-3")')
+        key = next(a["id"] for a in self.admin("/inbox")[1]["asks"] if a["agent"] == "shi-memory")
+        url = f"/asks/{key}/answer"
+        choice = {"answer": "Зберегти"}
+        self.assertEqual(self.admin(url, choice, "bad")[0], 403)
+        self.assertEqual(self.admin(url, {"answer": "other"})[0], 400)
+        self.assertEqual(self.http(self.mp, "/admin" + url, choice)[0], 404)
+        self.assertEqual(json.loads(local('print(m.before_task("test"))')), [])
+        self.assertEqual(self.admin(url, choice)[0], 200)
+        self.assertEqual(len(json.loads(local('print(m.before_task("test"))'))), 1)
+        self.assertEqual(self.admin(url, {"answer": "Відхилити"})[0], 400)
+
+
 class MemoryTest(unittest.TestCase):
     def setUp(self):
         from unittest.mock import patch
