@@ -39,7 +39,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "6.3"
+VERSION = "6.3.1"
 HOME = Path("~").expanduser()
 CONF = HOME / ".pocket_mcp_agents.json"
 ADMIN_FILE = HOME / ".pocket_mcp_admin"
@@ -1320,9 +1320,14 @@ class Admin(Base):
                 data = self._body() or {}
                 try:
                     result = owner_task(data)
-                except Exception:
-                    log("owner", "task", {}, False, "update failed")
-                    return self._send(400, {"error": "Перевір номер задачі, розмір відповіді та з’єднання з Notion"})
+                except ValueError as e:
+                    # Наші власні повідомлення українською — безпечні, показуємо як є.
+                    log("owner", "task", {}, False, "update failed: ValueError")
+                    return self._send(400, {"error": str(e)[:200]})
+                except Exception as e:
+                    log("owner", "task", {}, False, f"update failed: {type(e).__name__}")
+                    return self._send(400, {"error": f"Notion не прийняв зміну ({type(e).__name__}). "
+                                                     "Перевір інтернет і ключ Notion у Termux"})
                 log("owner", "task", {"code": data["code"]}, True)
                 return self._send(200, result)
             body = self._body() if method == "POST" else None

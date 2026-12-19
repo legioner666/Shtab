@@ -262,7 +262,12 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(task["Статус"]["status"]["name"], "В роботі")
         result = task["Результат"]["rich_text"][0]["plain_text"]
         self.assertLess(result.index("first"), result.index("second"))
-        self.assertEqual(self.admin("/task", dict(data, status="invalid"))[0], 400)
+        code, body = self.admin("/task", dict(data, status="invalid"))
+        self.assertEqual(code, 400)
+        self.assertEqual(body["error"], "Невідомий статус")  # власник бачить справжню причину
+        code, body = self.admin("/task", {"code": "AGI-TASK-999", "reply": "x"})
+        self.assertEqual(code, 400)
+        self.assertIn("not found", body["error"])
 
     def test_07_claude_without_shtab(self):
         self.assertNotIn("shtab_chat", self.tools("CL"))

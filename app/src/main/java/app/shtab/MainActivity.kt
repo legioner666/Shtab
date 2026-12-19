@@ -367,46 +367,68 @@ fun TaskDialog(hub: Hub, t: Task, onDismiss: () -> Unit) {
     var full by remember { mutableStateOf(t) }
     var error by remember { mutableStateOf<String?>(null) }
     var ready by remember { mutableStateOf(false) }
-    LaunchedEffect(t.id) { error = try { full = hub.task(t.id); ready = true; null } catch (e: Exception) { e.message } }
+    var showAll by remember { mutableStateOf(false) }
+    LaunchedEffect(t.id) {
+        error = try { full = hub.task(t.id); ready = true; null } catch (e: Exception) {
+            // Не блокуємо збереження: для запису достатньо номера задачі з картки.
+            ready = t.code.isNotBlank(); "Не вдалося завантажити задачу: ${e.message ?: "немає зв'язку"}"
+        }
+    }
+    val why = when {
+        bridge.code.isBlank() -> "Спочатку підключи міст у «Доступах»"
+        !ready -> "Завантажую задачу…"
+        reply.isBlank() && status.isBlank() -> "Обери статус або напиши відповідь"
+        else -> null
+    }
     AlertDialog(
         onDismissRequest = { if (!saving) onDismiss() }, containerColor = Panel,
-        title = { Text(full.title) },
+        title = { Text(full.title, maxLines = 3, overflow = TextOverflow.Ellipsis) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text("${full.status} · ${full.executor}", color = statusColor(full.status), fontSize = 13.sp)
-                if (full.result.isNotBlank()) {
-                    Text("Результат", color = Gold, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 12.dp))
-                    Text(full.result)
-                }
-                if (full.body.isNotBlank()) {
-                    Text("Опис", color = Gold, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 12.dp))
-                    Text(full.body)
-                }
-                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                // Помилка й керування — нагорі, щоб їх не ховав довгий результат.
+                error?.let { Text("⚠ $it", color = Color(0xFFF07070), fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 8.dp)) }
+                Row(Modifier.horizontalScroll(rememberScrollState()).padding(top = 8.dp)) {
                     listOf("Нове", "В роботі", "Потрібен власник", "Готово").forEach { value ->
                         FilterChip(status.ifBlank { full.status } == value,
                             { status = if (value == full.status) "" else value },
                             { Text(value) }, Modifier.padding(end = 4.dp), enabled = ready && !saving)
                     }
                 }
-                OutlinedTextField(reply, { reply = it }, enabled = ready && !saving,
-                    label = { Text("Дописати відповідь або результат") })
-                if (bridge.code.isBlank()) Text("Спочатку підключи міст у «Доступах»", color = Gold)
-                error?.let { Text(it, color = Color(0xFFF07070), modifier = Modifier.padding(top = 8.dp)) }
+                OutlinedTextField(reply, { reply = it }, enabled = ready && !saving, minLines = 2,
+                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                    label = { Text("Дописати відповідь або результат") }, modifier = Modifier.fillMaxWidth())
+                if (status.isBlank() && reply.isNotBlank() && full.status == "Потрібен власник")
+                    Text("Статус лишиться «Потрібен власник», тож картка не зникне з «Від мене». Щоб передати назад виконавцю — обери «В роботі».",
+                        fontSize = 12.sp, color = Gold, modifier = Modifier.padding(top = 4.dp))
+                why?.let { Text(it, fontSize = 12.sp, color = Muted, modifier = Modifier.padding(top = 4.dp)) }
+                if (full.result.isNotBlank()) {
+                    Text("Результат", color = Gold, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 12.dp))
+                    Text(full.result, maxLines = if (showAll) Int.MAX_VALUE else 6, overflow = TextOverflow.Ellipsis)
+                    TextButton(onClick = { showAll = !showAll }) { Text(if (showAll) "Згорнути" else "Показати все") }
+                }
+                if (full.body.isNotBlank() && showAll) {
+                    Text("Опис", color = Gold, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 12.dp))
+                    Text(full.body)
+                }
             }
         },
         confirmButton = {
             Row {
                 TextButton(onDismiss, enabled = !saving) { Text("Закрити") }
-                Button(enabled = ready && !saving && bridge.code.isNotBlank() && (reply.isNotBlank() || status.isNotBlank()),
+                Button(enabled = why == null && !saving,
                     onClick = {
-                        saving = true
+                        saving = true; error = null
                         scope.launch {
                             try {
                                 bridge.editTask(full.copy(code = full.code.ifBlank { t.code }), status, reply)
+                                android.widget.Toast.makeText(ctx,
+                                    if (status.isNotBlank()) "Збережено: $status" else "Відповідь записано в задачу",
+                                    android.widget.Toast.LENGTH_SHORT).show()
                                 onDismiss()
                             } catch (e: Exception) {
-                                error = e.message
+                                error = "Не збережено: ${e.message ?: "немає зв'язку з мостом"}"
+                                android.widget.Toast.makeText(ctx, error, android.widget.Toast.LENGTH_LONG).show()
                                 saving = false
                             }
                         }
@@ -416,7 +438,7 @@ fun TaskDialog(hub: Hub, t: Task, onDismiss: () -> Unit) {
         dismissButton = {
             if (full.url.startsWith("http")) TextButton(onClick = {
                 ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(full.url)))
-            }) { Text("Відкрити в Notion") }
+            }) { Text("Notion") }
         },
     )
 }
