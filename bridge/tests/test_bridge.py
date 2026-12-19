@@ -269,6 +269,23 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(code, 400)
         self.assertIn("not found", body["error"])
 
+    def test_task_id_forms(self):
+        dump = self.http(self.np, "/_dump", {}, {"Authorization": "Bearer secret_TEST"})[1]
+        pocket = next(p for p in dump["tasks"] if p["properties"]["ID"]["unique_id"]["number"] == 3)
+        self.assertEqual(self.admin("/agents", {"name": "idtester", "read": [str(self.home / "AI")], "shtab": True})[0], 200)
+        t = self.token_of("idtester")
+        pid = pocket["id"].replace("-", "")
+        # id сторінки, що закінчується на цифру, більше не стає «задачею №<цифра>»
+        out, err = self.tool(t, "shtab_update_task", {"task_id": pid[:-1] + "1", "status": "В роботі"})
+        self.assertTrue(err)
+        self.assertNotIn("AGI-TASK", out)  # не підмінилось на іншу задачу
+        for bad in ("abc2", "12abc", "task 1"):
+            self.assertTrue(self.tool(t, "shtab_update_task", {"task_id": bad, "status": "В роботі"})[1])
+        # справжній id сторінки знаходить саме цю задачу (і перевірка виконавця далі працює)
+        out, err = self.tool(t, "shtab_update_task", {"task_id": pid, "status": "В роботі"})
+        self.assertTrue(err)
+        self.assertIn("AGI-TASK-3 belongs to Pocket AGI", out)
+
     def test_notion_token_fallback(self):
         # Pocket AGI тримає ключ у ~/.secrets/notion_token — міст має його знайти
         main, agi = self.home / ".secrets" / "notion", self.home / ".secrets" / "notion_token"
