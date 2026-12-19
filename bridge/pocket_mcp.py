@@ -39,7 +39,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "6.3.1"
+VERSION = "6.3.2"
 HOME = Path("~").expanduser()
 CONF = HOME / ".pocket_mcp_agents.json"
 ADMIN_FILE = HOME / ".pocket_mcp_admin"
@@ -48,6 +48,11 @@ TUNNEL_LOG = HOME / "mcp_logs" / "tunnel.log"
 REQ_LOG = HOME / "mcp_logs" / "requests.log"
 OWNER_DB = HOME / ".pocket_mcp_owner.sqlite"
 NOTION_KEY = HOME / ".secrets" / "notion"
+NOTION_KEY_AGI = HOME / ".secrets" / "notion_token"  # той самий ключ, яким користується Pocket AGI
+
+
+def _notion_key_file():
+    return NOTION_KEY if NOTION_KEY.exists() or not NOTION_KEY_AGI.exists() else NOTION_KEY_AGI
 PORT = int(os.environ.get("POCKET_PORT", "8765"))
 ADMIN_PORT = int(os.environ.get("POCKET_ADMIN_PORT", "8766"))
 AI_DIR = "/storage/emulated/0/Download/AI"
@@ -490,7 +495,7 @@ def t_status(ag):
 # ---------------- «Штаб» in Notion (the key never leaves this process) ----------------
 def _notion_key():
     try:
-        raw = NOTION_KEY.read_text().strip()
+        raw = _notion_key_file().read_text().strip()
     except OSError:
         raise ValueError("Notion key not found on the phone (~/.secrets/notion). Owner: agi notion-setup")
     if raw.startswith("{"):
@@ -1218,7 +1223,7 @@ def admin(method, path, body):
 
         if method == "GET" and parts == ["status"]:
             return {"version": VERSION, "public_url": public_url(conf), "public_url_fixed": bool(conf.get("public_url")),
-                    "agents": len(agents), "notion_key": NOTION_KEY.exists()}
+                    "agents": len(agents), "notion_key": _notion_key_file().exists()}
         if method == "POST" and parts == ["panic"]:
             count = sum(bool(a["enabled"]) for a in agents.values())
             for agent in agents.values():

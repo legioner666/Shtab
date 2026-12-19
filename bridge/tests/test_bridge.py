@@ -269,6 +269,17 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(code, 400)
         self.assertIn("not found", body["error"])
 
+    def test_notion_token_fallback(self):
+        # Pocket AGI тримає ключ у ~/.secrets/notion_token — міст має його знайти
+        main, agi = self.home / ".secrets" / "notion", self.home / ".secrets" / "notion_token"
+        main.rename(agi)
+        try:
+            self.assertEqual(self.admin("/task", {"code": "3", "reply": "via notion_token"})[0], 200)
+            out, err = self.tool("CL", "read_file", {"path": str(agi)})
+            self.assertTrue(err)  # ШІ файл ключа не бачать
+        finally:
+            agi.rename(main)
+
     def test_07_claude_without_shtab(self):
         self.assertNotIn("shtab_chat", self.tools("CL"))
 
