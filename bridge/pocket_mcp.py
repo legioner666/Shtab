@@ -39,7 +39,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "6.3.2"
+VERSION = "6.3.3"
 HOME = Path("~").expanduser()
 CONF = HOME / ".pocket_mcp_agents.json"
 ADMIN_FILE = HOME / ".pocket_mcp_admin"
@@ -588,7 +588,15 @@ def t_shtab_new_task(ag, title, executor, details="", project="", priority="Се
 
 
 def _find_task(task_id):
-    m = re.search(r"(\d+)\s*$", str(task_id))
+    tid = str(task_id).strip()
+    pid = re.sub(r"-", "", tid.rsplit("/", 1)[-1].split("?")[0])
+    if re.fullmatch(r"[0-9a-f]{32}", pid):  # id сторінки Notion: лише якщо вона з бази «Завдання ШІ»
+        pg = notion("GET", f"/pages/{pid}")
+        if pg.get("parent", {}).get("database_id", "").replace("-", "") != DB_TASKS.replace("-", ""):
+            raise ValueError(f"task {task_id} not found")
+        return pg
+    # Раніше бралися будь-які цифри в кінці — id сторінки «…eaf2» ставав задачею №2.
+    m = re.fullmatch(r"(?:#|№|AGI-TASK-)?\s*(\d+)", tid, re.I)
     if not m:
         raise ValueError("task_id: give the number, e.g. 12 or AGI-TASK-12")
     res = notion("POST", f"/databases/{DB_TASKS}/query",

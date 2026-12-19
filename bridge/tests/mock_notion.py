@@ -5,7 +5,7 @@ TASKS, CHAT = "42d8c17e165f81aabbd4fa45d9fa78e1", "4318c17e165f81d49ae1f97cacd7d
 def sel(n): return {"type": "select", "select": {"name": n} if n else None}
 def rt(t, kind="rich_text"): return {"type": kind, kind: [{"plain_text": t}]}
 def mk_task(title, ex, status="Нове"):
-    n = next(seq); return {"id": str(uuid.uuid4()), "url": f"https://notion.so/t{n}", "created_time": f"2026-12-18T10:{n:02d}:00.000Z",
+    n = next(seq); return {"id": str(uuid.uuid4()), "parent": {"type": "database_id", "database_id": "42d8c17e-165f-81aa-bbd4-fa45d9fa78e1"}, "url": f"https://notion.so/t{n}", "created_time": f"2026-12-18T10:{n:02d}:00.000Z",
       "properties": {"ID": {"type": "unique_id", "unique_id": {"prefix": "AGI-TASK", "number": n}}, "Завдання": rt(title, "title"),
       "Статус": {"type": "status", "status": {"name": status}}, "Виконавець": sel(ex), "Проєкт": sel(None), "Пріоритет": sel("Середній"), "Результат": rt("")}}
 DB["tasks"] += [mk_task("Перевірити міст", "GPT"), mk_task("Старе", "Claude", "Готово"), mk_task("Задача Pocket", "Pocket AGI")]
@@ -47,6 +47,11 @@ class H(BaseHTTPRequestHandler):
             if key == "tasks": pg["properties"]["ID"] = {"type": "unique_id", "unique_id": {"prefix": "AGI-TASK", "number": n}}
             DB[key].append(pg); return self.send(200, pg)
         if self.path == "/_dump": return self.send(200, DB)
+        self.send(404, {"message": "nf"})
+    def do_GET(self):
+        pid = self.path.split("/")[-1]
+        for pg in DB["tasks"] + DB["chat"]:
+            if pg["id"].replace("-", "") == pid: return self.send(200, pg)
         self.send(404, {"message": "nf"})
     def do_PATCH(self):
         b = self.body(); pid = self.path.split("/")[-1]
