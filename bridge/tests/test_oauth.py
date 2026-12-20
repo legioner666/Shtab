@@ -1,11 +1,14 @@
-"""OAuth 2.1 для конектора claude.ai: повний вхід офіційним MCP SDK (OAuthClientProvider) + перевірки безпеки.
+"""OAuth 2.1 конектора claude.ai — регресійні тести (v6.5.0, за рев'ю Атласа).
+Критерії: непідтверджений клієнт і чужий ресурс не отримують токен; відкликаний доступ не оживає після
+повторного ввімкнення; штатний вхід Claude (офіційний MCP SDK) працює.
 Запуск: pip install "mcp>=1.30,<2" && python bridge/tests/test_oauth.py"""
 import asyncio, base64, hashlib, json, os, re, socket, subprocess, sys, tempfile, time, unittest
 import urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
 BRIDGE = Path(__file__).resolve().parents[1] / "pocket_mcp.py"
-TOKEN = "LegacyTokenLegacyTokenLegacy12345"
+LEGACY = "LegacyTokenLegacyTokenLegacy12345"
+CB = "https://claude.ai/api/mcp/auth_callback"
 
 
 def free():
@@ -22,13 +25,16 @@ def http(method, url, data=None, headers=None, form=False):
     if data is not None:
         body = urllib.parse.urlencode(data).encode() if form else json.dumps(data).encode()
     h = {"Content-Type": "application/x-www-form-urlencoded" if form else "application/json", **(headers or {})}
-    req = urllib.request.Request(url, data=body, method=method, headers=h)
-    opener = urllib.request.build_opener(NoRedirect)
     try:
-        r = opener.open(req)
+        r = urllib.request.build_opener(NoRedirect).open(urllib.request.Request(url, data=body, method=method, headers=h))
         return r.status, dict(r.headers), r.read()
     except urllib.error.HTTPError as e:
         return e.code, dict(e.headers), e.read()
+
+
+def pkce():
+    v = base64.urlsafe_b64encode(os.urandom(40)).rstrip(b"=").decode()
+    return v, base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).rstrip(b"=").decode()
 
 
 class OAuthTest(unittest.TestCase):
@@ -37,77 +43,177 @@ class OAuthTest(unittest.TestCase):
         cls.home = Path(tempfile.mkdtemp())
         (cls.home / "AI").mkdir()
         (cls.home / "AI" / "a.txt").write_text("привіт")
-        (cls.home / ".pocket_mcp_agents.json").write_text(json.dumps({"agents": {"claude": {
-            "token": TOKEN, "read": [str(cls.home / "AI"), str(cls.home)], "write": []}}}))
         cls.port = free()
-        env = dict(os.environ, HOME=str(cls.home), POCKET_PORT=str(cls.port), POCKET_ADMIN_PORT=str(free()))
-        cls.proc = subprocess.Popen([sys.executable, str(BRIDGE)], env=env,
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        cls.res = cls.base + "/mcp"
+        cls.conf = cls.home / ".pocket_mcp_agents.json"
+        cls.conf.write_text(json.dumps({"public_url": cls.base, "agents": {"claude": {
+            "token": LEGACY, "id": "aid-claude-1", "read": [str(cls.home / "AI"), str(cls.home)], "write": []}}}))
+        cls.env = dict(os.environ, HOME=str(cls.home), POCKET_PORT=str(cls.port), POCKET_ADMIN_PORT=str(free()))
+        cls.proc = subprocess.Popen([sys.executable, str(BRIDGE)], env=cls.env,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(100):
             try:
                 socket.create_connection(("127.0.0.1", cls.port), .2).close(); break
             except OSError:
                 time.sleep(.05)
-        cls.base = f"http://127.0.0.1:{cls.port}"
-        cls.code = (cls.home / ".pocket_mcp_admin").read_text().strip()
+        cls.admin = (cls.home / ".pocket_mcp_admin").read_text().strip()
 
     @classmethod
     def tearDownClass(cls):
         cls.proc.terminate(); cls.proc.wait(5)
 
+    # ---------- помічники ----------
+    def consent(self):
+        out = subprocess.run([sys.executable, str(BRIDGE), "consent"], env=self.env, capture_output=True, text=True).stdout
+        m = re.search(r"код згоди ([0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4})", out)
+        self.assertTrue(m, out)
+        return m.group(1)
+
     def register(self):
-        st, _, b = http("POST", self.base + "/register",
-                        {"redirect_uris": ["https://claude.ai/api/mcp/auth_callback"], "client_name": "Claude"})
-        self.assertEqual(201, st)
+        st, _, b = http("POST", self.base + "/register", {"redirect_uris": [CB], "client_name": "Claude"})
+        self.assertEqual(201, st, b)
         return json.loads(b)["client_id"]
 
-    def authorize(self, cid, challenge, code=None):
-        q = {"response_type": "code", "client_id": cid, "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
-             "code_challenge": challenge, "code_challenge_method": "S256", "state": "xyz",
-             "resource": self.base + "/mcp"}
+    def open_request(self, cid, challenge, resource=None):
+        q = {"response_type": "code", "client_id": cid, "redirect_uri": CB, "code_challenge": challenge,
+             "code_challenge_method": "S256", "state": "st", "resource": resource or self.res}
         st, _, page = http("GET", self.base + "/authorize?" + urllib.parse.urlencode(q))
-        self.assertEqual(200, st)
-        self.assertIn("pair_code", page.decode())
-        return http("POST", self.base + "/authorize", {**q, "pair_code": code or self.code}, form=True)
+        return st, page.decode()
 
-    def test_01_unauthenticated_mcp_gets_401_with_metadata_pointer(self):
-        st, h, _ = http("POST", self.base + "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-        self.assertEqual(401, st)
-        self.assertIn('resource_metadata="', h.get("WWW-Authenticate", ""))
-        st, _, b = http("GET", self.base + "/.well-known/oauth-protected-resource/mcp")
-        self.assertEqual(self.base + "/mcp", json.loads(b)["resource"])
-        st, _, b = http("GET", self.base + "/.well-known/oauth-authorization-server")
-        meta = json.loads(b)
-        self.assertEqual(["S256"], meta["code_challenge_methods_supported"])
-        self.assertTrue(meta["registration_endpoint"].endswith("/register"))
+    def rid(self, page):
+        return re.search(r'name="rid" value="([^"]+)"', page).group(1)
 
-    def test_02_wrong_code_and_bad_pkce_rejected(self):
+    def approve(self, rid, code):
+        return http("POST", self.base + "/authorize", {"rid": rid, "consent_code": code}, form=True)
+
+    def login(self):
+        """Штатний вхід: реєстрація → сторінка згоди → код з Termux → токени."""
         cid = self.register()
-        verifier = "v" * 50
-        ch = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
-        st, _, _ = self.authorize(cid, ch, code="AAAA-BBBB-CCCC")
-        self.assertEqual(403, st)
-        st, h, _ = self.authorize(cid, ch)
+        v, ch = pkce()
+        st, page = self.open_request(cid, ch)
+        self.assertEqual(200, st, page)
+        st, h, _ = self.approve(self.rid(page), self.consent())
         self.assertEqual(302, st)
         code = urllib.parse.parse_qs(urllib.parse.urlsplit(h["Location"]).query)["code"][0]
-        st, _, b = http("POST", self.base + "/token", {"grant_type": "authorization_code", "code": code,
-                        "client_id": cid, "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
-                        "code_verifier": "wrong" * 10}, form=True)
-        self.assertEqual(400, st)
-        # код одноразовий: навіть правильний verifier після невдалої спроби не спрацює
-        st, _, _ = http("POST", self.base + "/token", {"grant_type": "authorization_code", "code": code,
-                        "client_id": cid, "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
-                        "code_verifier": verifier}, form=True)
-        self.assertEqual(400, st)
+        st, _, b = http("POST", self.base + "/token", {"grant_type": "authorization_code", "code": code, "client_id": cid,
+                        "redirect_uri": CB, "code_verifier": v, "resource": self.res}, form=True)
+        self.assertEqual(200, st, b)
+        return cid, json.loads(b)
 
-    def test_03_unregistered_redirect_rejected(self):
+    def call(self, access):
+        st, _, b = http("POST", self.base + "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                        headers={"Authorization": "Bearer " + access})
+        return st
+
+    def set_enabled(self, on):
+        c = json.loads(self.conf.read_text())
+        c["agents"]["claude"]["enabled"] = on
+        self.conf.write_text(json.dumps(c))
+        time.sleep(0.05)
+
+    # ---------- метадані й ресурс ----------
+    def test_metadata_from_canonical_address_not_host(self):
+        st, h, _ = http("POST", self.base + "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                        headers={"Host": "evil.example"})
+        self.assertEqual(401, st)
+        self.assertIn(self.base, h.get("WWW-Authenticate", ""))
+        self.assertNotIn("evil", h.get("WWW-Authenticate", ""))
+        _, _, b = http("GET", self.base + "/.well-known/oauth-protected-resource/mcp", headers={"Host": "evil.example"})
+        self.assertEqual(self.res, json.loads(b)["resource"])
+        _, _, b = http("GET", self.base + "/.well-known/oauth-authorization-server")
+        self.assertEqual(["S256"], json.loads(b)["code_challenge_methods_supported"])
+
+    def test_foreign_resource_gets_no_token(self):
         cid = self.register()
-        q = {"response_type": "code", "client_id": cid, "redirect_uri": "https://evil.example/cb",
-             "code_challenge": "x", "code_challenge_method": "S256"}
-        st, _, _ = http("GET", self.base + "/authorize?" + urllib.parse.urlencode(q))
+        v, ch = pkce()
+        st, _ = self.open_request(cid, ch, resource="https://other.example/mcp")
+        self.assertEqual(400, st)
+        # чесний код, але інший resource на обміні
+        st, page = self.open_request(cid, ch)
+        _, h, _ = self.approve(self.rid(page), self.consent())
+        code = urllib.parse.parse_qs(urllib.parse.urlsplit(h["Location"]).query)["code"][0]
+        st, _, b = http("POST", self.base + "/token", {"grant_type": "authorization_code", "code": code, "client_id": cid,
+                        "redirect_uri": CB, "code_verifier": v, "resource": "https://other.example/mcp"}, form=True)
+        self.assertEqual(400, st)
+        self.assertEqual("invalid_target", json.loads(b)["error"])
+
+    # ---------- клієнт і згода ----------
+    def test_unverified_client_rejected(self):
+        st, _, _ = http("POST", self.base + "/register", {"redirect_uris": ["https://evil.example/cb"], "client_name": "Claude"})
+        self.assertEqual(400, st)
+        st, _ = self.open_request("c_unknown", "x" * 43)
         self.assertEqual(400, st)
 
-    def test_04_full_flow_with_official_sdk_oauth_client(self):
+    def test_admin_code_is_not_a_consent_code(self):
+        cid = self.register()
+        st, page = self.open_request(cid, pkce()[1])
+        st, _, _ = self.approve(self.rid(page), self.admin)
+        self.assertEqual(403, st)
+
+    def test_consent_code_is_bound_to_one_request(self):
+        cid = self.register()
+        _, page1 = self.open_request(cid, pkce()[1])
+        code = self.consent()  # видано для найсвіжішого запиту = page1
+        _, page2 = self.open_request(cid, pkce()[1])
+        st, _, _ = self.approve(self.rid(page2), code)  # не той запит
+        self.assertEqual(403, st)
+        st, _, _ = self.approve(self.rid(page1), code)
+        self.assertEqual(302, st)
+        st, _, _ = self.approve(self.rid(page1), code)  # одноразовий
+        self.assertEqual(403, st)
+
+    def test_lockout_is_per_request_owner_not_locked(self):
+        cid = self.register()
+        _, page = self.open_request(cid, pkce()[1])
+        rid = self.rid(page)
+        self.consent()
+        for i in range(5):
+            self.assertEqual(403, self.approve(rid, f"0000-0000-000{i}")[0])
+        _, _, b = self.approve(rid, "0000-0000-0009")
+        self.assertIn("застарів", b.decode())  # запит згорів
+        cid, tok = self.login()  # новий запит — власник заходить
+        self.assertEqual(200, self.call(tok["access_token"]))
+
+    # ---------- відкликання й refresh ----------
+    def test_disable_revokes_and_reenable_does_not_revive(self):
+        cid, tok = self.login()
+        self.assertEqual(200, self.call(tok["access_token"]))
+        self.set_enabled(False)
+        self.assertEqual(401, self.call(tok["access_token"]))
+        self.set_enabled(True)
+        self.assertEqual(401, self.call(tok["access_token"]))
+        st, _, _ = http("POST", self.base + "/token", {"grant_type": "refresh_token", "client_id": cid,
+                        "refresh_token": tok["refresh_token"]}, form=True)
+        self.assertEqual(400, st)
+
+    def test_refresh_requires_client_and_reuse_revokes_session(self):
+        cid, tok = self.login()
+        st, _, _ = http("POST", self.base + "/token", {"grant_type": "refresh_token",
+                        "refresh_token": tok["refresh_token"]}, form=True)
+        self.assertEqual(400, st)  # без client_id
+        st, _, b = http("POST", self.base + "/token", {"grant_type": "refresh_token", "client_id": cid,
+                        "refresh_token": tok["refresh_token"]}, form=True)
+        self.assertEqual(200, st)
+        new = json.loads(b)
+        self.assertEqual(3600, new["expires_in"])
+        self.assertEqual(200, self.call(new["access_token"]))
+        st, _, _ = http("POST", self.base + "/token", {"grant_type": "refresh_token", "client_id": cid,
+                        "refresh_token": tok["refresh_token"]}, form=True)  # повтор старого — крадіжка
+        self.assertEqual(400, st)
+        self.assertEqual(401, self.call(new["access_token"]))  # уся сесія відкликана
+        st, _, _ = http("POST", self.base + "/token", {"grant_type": "refresh_token", "client_id": cid,
+                        "refresh_token": new["refresh_token"]}, form=True)
+        self.assertEqual(400, st)
+
+    def test_revoke_all_command(self):
+        cid, tok = self.login()
+        out = subprocess.run([sys.executable, str(BRIDGE), "oauth-revoke"], env=self.env, capture_output=True, text=True).stdout
+        self.assertIn("Відкликано", out)
+        self.assertEqual(401, self.call(tok["access_token"]))
+
+    # ---------- штатний вхід Claude ----------
+    def test_full_flow_with_official_sdk_oauth_client(self):
         from mcp import ClientSession
         from mcp.client.auth import OAuthClientProvider, TokenStorage
         from mcp.client.streamable_http import streamablehttp_client
@@ -123,9 +229,10 @@ class OAuthTest(unittest.TestCase):
 
         holder = {}
 
-        async def redirect_handler(url):  # «браузер власника»: відкриває сторінку й вводить код
-            q = {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).items()}
-            st, h, _ = http("POST", test.base + "/authorize", {**q, "pair_code": test.code}, form=True)
+        async def redirect_handler(url):  # «браузер власника»: сторінка згоди + код із Termux
+            st, _, page = http("GET", url)
+            assert st == 200, page
+            st, h, _ = test.approve(test.rid(page.decode()), test.consent())
             assert st == 302, st
             holder["loc"] = h["Location"]
 
@@ -135,55 +242,35 @@ class OAuthTest(unittest.TestCase):
 
         storage = Mem()
         provider = OAuthClientProvider(
-            server_url=self.base + "/mcp",
-            client_metadata=OAuthClientMetadata(client_name="Claude", redirect_uris=["https://claude.ai/api/mcp/auth_callback"],
-                                                grant_types=["authorization_code", "refresh_token"], response_types=["code"],
-                                                token_endpoint_auth_method="none"),
+            server_url=self.res,
+            client_metadata=OAuthClientMetadata(client_name="Claude", redirect_uris=[CB],
+                                                grant_types=["authorization_code", "refresh_token"],
+                                                response_types=["code"], token_endpoint_auth_method="none"),
             storage=storage, redirect_handler=redirect_handler, callback_handler=callback_handler)
 
         async def run():
-            async with streamablehttp_client(self.base + "/mcp", auth=provider) as (r, w, _):
+            async with streamablehttp_client(self.res, auth=provider) as (r, w, _):
                 async with ClientSession(r, w) as s:
-                    init = await s.initialize()
+                    await s.initialize()
                     tools = await s.list_tools()
                     res = await s.call_tool("read_file", {"path": str(self.home / "AI" / "a.txt")})
-                    return init, tools, res
-        init, tools, res = asyncio.run(run())
-        self.assertEqual("pocket-agi", init.serverInfo.name)
+                    return tools, res
+        tools, res = asyncio.run(run())
         self.assertIn("list_roots", [t.name for t in tools.tools])
         self.assertIn("привіт", res.content[0].text)
-        # секрети OAuth не читаються інструментами, токенів немає в журналі
         access = storage.tokens.access_token
+        # файл OAuth закритий від інструментів; токенів і кодів немає в журналах
         st, _, b = http("POST", self.base + "/mcp", {"jsonrpc": "2.0", "id": 9, "method": "tools/call",
                         "params": {"name": "read_file", "arguments": {"path": str(self.home / ".pocket_mcp_oauth.json")}}},
                         headers={"Authorization": "Bearer " + access})
         self.assertTrue(json.loads(b)["result"]["isError"])
         logs = "".join(p.read_text(errors="replace") for p in self.home.rglob("*") if p.is_file() and p.suffix in (".log", ".md"))
         self.assertNotIn(access, logs)
-        self.assertNotIn(self.code, logs)
-        # refresh: новий токен працює, старий refresh одноразовий
-        refresh = storage.tokens.refresh_token
-        st, _, b = http("POST", self.base + "/token", {"grant_type": "refresh_token", "refresh_token": refresh}, form=True)
-        self.assertEqual(200, st)
-        st, _, _ = http("POST", self.base + "/token", {"grant_type": "refresh_token", "refresh_token": refresh}, form=True)
-        self.assertEqual(400, st)
-        # access-токен не можна використати як refresh
-        st, _, _ = http("POST", self.base + "/token", {"grant_type": "refresh_token", "refresh_token": access}, form=True)
-        self.assertEqual(400, st)
+        self.assertNotIn(self.admin, logs)
 
-    def test_05_legacy_token_url_still_works(self):
-        st, _, b = http("POST", f"{self.base}/{TOKEN}/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    def test_legacy_token_url_still_works(self):
+        st, _, b = http("POST", f"{self.base}/{LEGACY}/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         self.assertEqual(200, st)
-        self.assertTrue(json.loads(b)["result"]["tools"])
-
-    def test_06_bruteforce_limited(self):
-        cid = self.register()
-        ch = "A" * 43
-        codes = [self.authorize(cid, ch, code=f"BAD-{i}")[0] for i in range(6)]
-        self.assertEqual([403] * 6, codes)
-        st, _, page = self.authorize(cid, ch)  # навіть правильний код блокується на 10 хв
-        self.assertEqual(403, st)
-        self.assertIn("Забагато", page.decode())
 
 
 if __name__ == "__main__":
