@@ -4,7 +4,8 @@ import tempfile
 
 AGI = DD = tempfile.mkdtemp(prefix="hubtest_")
 TOKEN_FILE = os.path.join(DD, "notion_token")
-DS, DB = "", "db"
+DS, DB = "", ""
+CHAT_DB = CHAT_DS = ""
 HINTS = {}
 CREATED = []
 LOG = []
@@ -48,7 +49,10 @@ def log(m):
 
 
 def chat_list(n):
-    return call("POST", "/v1/databases/chat/query", {"page_size": n}).get("results", [])
+    path = f"/v1/data_sources/{CHAT_DS}/query" if CHAT_DS else f"/v1/databases/{CHAT_DB}/query"
+    if path in ("/v1/databases//query", "/v1/data_sources//query"):
+        raise ApiError(400, "Invalid request URL.")
+    return call("POST", path, {"page_size": n}).get("results", [])
 
 
 def chat_post(author, to, text):

@@ -161,18 +161,18 @@ class HubV2Test(unittest.TestCase):
         finally:
             ns.FAIL_DS = False
         self.assertEqual(200, st, d)
-        self.assertEqual(("/v1/databases/db/query", "2022-06-28"), ns.CALLS[-1])
+        self.assertEqual(("/v1/databases/42d8c17e165f81aabbd4fa45d9fa78e1/query", "2022-06-28"), ns.CALLS[-1])
 
     def test_create_task_uses_old_api_version(self):
         ns.CALLS.clear()
         self.v2("POST", "/api/tasks", json.dumps({"title": "T", "executor": "GPT"}).encode())
         self.assertEqual(("/v1/pages", "2022-06-28"), ns.CALLS[-1])
 
-    def test_chat_list_gets_old_api_version(self):
+    def test_chat_works_without_daemon_env(self):
         ns.CALLS.clear()
         st, d, _ = self.v2("GET", "/api/chat")
         self.assertEqual(200, st, d)
-        self.assertEqual(("/v1/databases/chat/query", "2022-06-28"), ns.CALLS[-1])
+        self.assertIn("4318c17e-165f-81a7-9369-000b75450d30", ns.CALLS[-1][0])
 
     # --- файли через v2 ---
     def test_file_upload_v2(self):

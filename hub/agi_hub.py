@@ -40,6 +40,18 @@ import notion_sync as ns  # noqa: E402
 
 E = os.environ
 AGI, DD = ns.AGI, ns.DD
+
+# Якщо хаб запущено не демоном (без daemon.conf), змінні NOTION_* порожні, і Notion відповідає
+# «Invalid request URL» на /v1/databases//query. Тоді беремо відомі ID баз «Штабу».
+_DEFAULT_IDS = {
+    "DB": "42d8c17e165f81aabbd4fa45d9fa78e1",          # «Завдання ШІ»
+    "DS": "42d8c17e-165f-81e8-9c14-000b91d5dea0",
+    "CHAT_DB": "4318c17e165f81d49ae1f97cacd7d259",     # «Розмова»
+    "CHAT_DS": "4318c17e-165f-81a7-9369-000b75450d30",
+}
+for _k, _v in _DEFAULT_IDS.items():
+    if not getattr(ns, _k, ""):
+        setattr(ns, _k, _v)
 PORT = int(E.get("HUB_PORT", "8091"))
 TOKEN_PATH = os.path.join(DD, "run", "hub_token")
 MAX_UPLOAD = 25 * 1024 * 1024
@@ -47,7 +59,7 @@ EXECUTORS = {"Pocket AGI", "Claude", "GPT", "Власник"}
 PROJECTS = {"Pocket AGI", "ACOS", "Відео", "Ігри", "Lirnyk", "Sonic Control"}
 PRIORITIES = {"Високий", "Середній", "Низький"}
 SAFE_NAME = re.compile(r"^[^/\\\x00]{1,180}$")
-HUB_VERSION = "2.0.2"
+HUB_VERSION = "2.0.3"
 PROTOCOL = 2
 MAX_SKEW = 60                      # с: запит v2, старший (або «молодший») за це, відкидається
 IDEM_PATH = os.path.join(DD, "run", "hub_idempotency.json")
