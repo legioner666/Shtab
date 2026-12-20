@@ -147,6 +147,27 @@ class HubV2Test(unittest.TestCase):
         st, d, _ = self.v2("POST", "/api/tasks", b"{oops")
         self.assertEqual((400, "недопустимий JSON"), (st, d["error"]))
 
+    # --- список задач (Notion: «Invalid request URL») ---
+    def test_tasks_use_data_source(self):
+        ns.CALLS.clear()
+        st, d, _ = self.v2("GET", "/api/tasks")
+        self.assertEqual(200, st, d)
+        self.assertIn("/data_sources/", ns.CALLS[0][0])
+
+    def test_tasks_fallback_uses_old_api_version(self):
+        ns.CALLS.clear(); ns.FAIL_DS = True
+        try:
+            st, d, _ = self.v2("GET", "/api/tasks")
+        finally:
+            ns.FAIL_DS = False
+        self.assertEqual(200, st, d)
+        self.assertEqual(("/v1/databases/db/query", "2022-06-28"), ns.CALLS[-1])
+
+    def test_create_task_uses_old_api_version(self):
+        ns.CALLS.clear()
+        self.v2("POST", "/api/tasks", json.dumps({"title": "T", "executor": "GPT"}).encode())
+        self.assertEqual(("/v1/pages", "2022-06-28"), ns.CALLS[-1])
+
     # --- файли через v2 ---
     def test_file_upload_v2(self):
         os.environ["HUB_FILES_BASE"] = ns.DD

@@ -47,7 +47,7 @@ EXECUTORS = {"Pocket AGI", "Claude", "GPT", "Власник"}
 PROJECTS = {"Pocket AGI", "ACOS", "Відео", "Ігри", "Lirnyk", "Sonic Control"}
 PRIORITIES = {"Високий", "Середній", "Низький"}
 SAFE_NAME = re.compile(r"^[^/\\\x00]{1,180}$")
-HUB_VERSION = "2.0.0"
+HUB_VERSION = "2.0.1"
 PROTOCOL = 2
 MAX_SKEW = 60                      # с: запит v2, старший (або «молодший») за це, відкидається
 IDEM_PATH = os.path.join(DD, "run", "hub_idempotency.json")
@@ -220,17 +220,27 @@ def task_summary(page):
     }
 
 
+# База «Завдання ШІ»: джерело даних (data source) — запасне, якщо в notion_sync його не задано.
+TASKS_DS = E.get("HUB_TASKS_DS", "42d8c17e-165f-81e8-9c14-000b91d5dea0")
+OLD_API = "2022-06-28"      # у новіших версіях Notion /v1/databases/<id>/query — «Invalid request URL»
+
+
 def list_tasks():
     body = {"page_size": 50, "sorts": [{"timestamp": "created_time", "direction": "descending"}]}
-    if ns.DS:
+    tries = []
+    for ds in dict.fromkeys(x for x in (getattr(ns, "DS", ""), TASKS_DS) if x):
+        tries.append((f"/v1/data_sources/{ds}/query", "2025-09-03"))
+    tries.append((f"/v1/databases/{ns.DB}/query", OLD_API))
+    last = None
+    for path, ver in tries:
         try:
-            res = ns.call("POST", f"/v1/data_sources/{ns.DS}/query", body, "2025-09-03")
+            res = ns.call("POST", path, body, ver)
             return [task_summary(p) for p in res.get("results", [])]
         except ns.ApiError as e:
-            if e.code not in (400, 404):
+            if e.code not in (400, 403, 404):
                 raise
-    res = ns.call("POST", f"/v1/databases/{ns.DB}/query", body)
-    return [task_summary(p) for p in res.get("results", [])]
+            last = e
+    raise last
 
 
 def get_task(tid):
@@ -275,7 +285,7 @@ def create_task(d):
         "children": [para("Створено в додатку «Штаб».")]
                     + ([para(f"Серія: {episode}")] if episode else [])
                     + [para(c) for c in chunks],
-    })
+    }, OLD_API)
     ns.log(f"додаток «Штаб»: нова задача «{title[:60]}» для {executor}")
     return task_summary(page)
 

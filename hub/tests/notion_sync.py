@@ -8,6 +8,8 @@ DS, DB = "", "db"
 HINTS = {}
 CREATED = []
 LOG = []
+CALLS = []
+FAIL_DS = False
 
 
 class ApiError(Exception):
@@ -17,6 +19,7 @@ class ApiError(Exception):
 
 
 def call(method, path, body=None, version=None):
+    CALLS.append((path, version))
     if method == "POST" and path == "/v1/pages":
         CREATED.append(body)
         n = len(CREATED)
@@ -24,6 +27,10 @@ def call(method, path, body=None, version=None):
             "Завдання": {"type": "title", "title": body["properties"]["Завдання"]["title"]},
             "Статус": {"type": "status", "status": {"name": "Нове"}}}}
     if path.endswith("/query"):
+        if "/databases/" in path and version != "2022-06-28":
+            raise ApiError(400, "HTTP 400: Invalid request URL")
+        if "/data_sources/" in path and FAIL_DS:
+            raise ApiError(404, "HTTP 404: not found")
         return {"results": []}
     raise ApiError(404, "not found")
 
