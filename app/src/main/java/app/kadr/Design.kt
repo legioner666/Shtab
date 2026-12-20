@@ -28,14 +28,14 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-val Night=Color(0xFF0E1117)
-val Bar=Color(0xFF141820)
+val Night=Color(0xFF14161C)  // як Ink у «Штабі»
+val Bar=Color(0xFF1E2129)
 val CardBg=Color(0xFF1B202A)
 val Raised=Color(0xFF282F3C)
 val Edge=Color(0xFF333B49)
 val MainText=Color(0xFFFFFBF4)
 val Dim=Color(0xFFB2BBCB)
-val Gold=Color(0xFFFFBE68)
+val Gold=Color(0xFFE8C46A)  // як Gold у «Штабі»
 val Mint=Color(0xFF78DFC0)
 val Sky=Color(0xFF91C4FF)
 val Rose=Color(0xFFFF9C95)

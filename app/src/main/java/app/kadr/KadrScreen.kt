@@ -54,38 +54,35 @@ fun Kadr(vm:StudioModel, hubCode:String="") {
         }
     }
     val holder=androidx.compose.runtime.saveable.rememberSaveableStateHolder()
-    Scaffold(containerColor=Night,contentWindowInsets=WindowInsets(0,0,0,0),
-        bottomBar={
-            if(current==null) NavigationBar(containerColor=Bar,tonalElevation=0.dp) {
-                val icons=listOf(Icons.Default.Home,Icons.AutoMirrored.Filled.List,Icons.Default.MailOutline,Icons.Default.Settings)
-                val names=listOf("Студія","Журнал","Штаб","Опції")
-                listOf(0,2,1,3).forEach { i ->
-                    NavigationBarItem(selected=vm.tab==i,onClick={ vm.tab=i },enabled=!vm.busy,
-                        icon={ Icon(icons[i],null) },alwaysShowLabel=androidx.compose.ui.platform.LocalDensity.current.fontScale<1.6f,label={ Text(names[i],fontSize=12.sp,lineHeight=14.sp,textAlign=androidx.compose.ui.text.style.TextAlign.Center) },
-                        colors=NavigationBarItemDefaults.colors(selectedIconColor=Gold,selectedTextColor=Gold,
-                            indicatorColor=Gold.copy(alpha=.12f),unselectedIconColor=Dim,unselectedTextColor=Dim))
-                }
-            }
-        }
-    ) { insets ->
+    // Усередині «Штабу»: без власної нижньої панелі й заголовка застосунку — лише вкладки розділу «Відео».
+    Scaffold(containerColor=Night,contentWindowInsets=WindowInsets(0,0,0,0)) { insets ->
         Box(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets).imePadding(),contentAlignment=Alignment.TopCenter) {
             Column(Modifier.widthIn(max=700.dp).fillMaxSize()) {
                 if(current==null) {
-                    Row(Modifier.fillMaxWidth().heightIn(min=62.dp).padding(horizontal=19.dp,vertical=7.dp),verticalAlignment=Alignment.CenterVertically) {
-                        Image(painterResource(app.shtab.R.drawable.ic_kadr),null,Modifier.size(34.dp))
-                        Spacer(Modifier.width(10.dp))
-                        if(vm.notice.isNotEmpty()) StatusLine(vm.notice,Modifier.weight(1f).heightIn(min=48.dp))
-                        else Text("Кадр",Modifier.weight(1f),fontWeight=FontWeight.Bold,fontSize=24.sp,letterSpacing=(-.7).sp)
-                        if(vm.tab!=2 && vm.notice.isEmpty()) Box(Modifier.widthIn(max=if(androidx.compose.ui.platform.LocalDensity.current.fontScale>1.5f) 139.dp else 178.dp).clip(CircleShape).clickable(enabled=!vm.busy,onClickLabel="Перейти до Штабу") { vm.tab=2 }
-                            .heightIn(min=48.dp),contentAlignment=Alignment.Center) {
+                    Row(Modifier.fillMaxWidth().heightIn(min=52.dp).padding(start=18.dp,end=12.dp,top=4.dp),verticalAlignment=Alignment.CenterVertically) {
+                        if(vm.notice.isNotEmpty()) StatusLine(vm.notice,Modifier.weight(1f).heightIn(min=44.dp))
+                        else Text("Відео",Modifier.weight(1f),fontWeight=FontWeight.Bold,fontSize=22.sp,color=Gold)
+                        if(vm.notice.isEmpty()) Box(Modifier.clip(CircleShape).clickable(enabled=!vm.busy,onClickLabel="Відповіді Штабу") { vm.tab=2 }
+                            .heightIn(min=44.dp),contentAlignment=Alignment.Center) {
                             when {
-                                vm.connected && vm.notion -> Badge("Штаб на зв’язку",Mint)
+                                vm.connected && vm.notion -> Badge("На зв’язку",Mint)
                                 vm.connected -> Badge("Без Notion",Gold)
-                            vm.paired -> Badge("Штаб офлайн",Gold)
-                                else -> Badge(if(androidx.compose.ui.platform.LocalDensity.current.fontScale>1.5f) "Офлайн" else "Підключити Штаб",Dim)
+                                vm.paired -> Badge("Хаб офлайн",Gold)
+                                else -> Badge("Не підключено",Dim)
                             }
                         }
                     }
+                    val order=listOf(0,2,1,3)
+                    val names=listOf("Серії","Журнал","Відповіді","Опції")
+                    ScrollableTabRow(selectedTabIndex=order.indexOf(vm.tab).coerceAtLeast(0),containerColor=Night,contentColor=Gold,
+                        edgePadding=12.dp,divider={ HorizontalDivider(color=Edge) }) {
+                        order.forEach { i ->
+                            Tab(selected=vm.tab==i,onClick={ if(!vm.busy) vm.tab=i },
+                                text={ Text(names[i],fontSize=14.sp,fontWeight=if(vm.tab==i) FontWeight.SemiBold else FontWeight.Normal) },
+                                selectedContentColor=Gold,unselectedContentColor=Dim)
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
                     if(!vm.loaded) {
                         if(!vm.busy) Secondary("Спробувати знову") { vm.load() }
                     } else holder.SaveableStateProvider(vm.tab) {
@@ -170,9 +167,7 @@ fun Kadr(vm:StudioModel, hubCode:String="") {
     val small=LocalConfiguration.current.screenHeightDp<710
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(top=8.dp,bottom=20.dp),
         verticalArrangement=Arrangement.spacedBy(if(small) 12.dp else 19.dp)) {
-        if(!small) Title("Мої серії")
         Column(Modifier.fillMaxWidth().clip(Rounded).background(CardBg)) {
-            Viewfinder(Modifier.fillMaxWidth().height(if(small) 100.dp else 194.dp),guides=true)
             Column(Modifier.padding(if(small) 14.dp else 19.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
                 Text("Почніть із назви",fontSize=23.sp,lineHeight=28.sp,fontWeight=FontWeight.Bold,letterSpacing=(-.5).sp)
                 if(!small) {
