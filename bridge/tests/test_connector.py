@@ -1,6 +1,6 @@
 """Рукостискання конектора Claude з мостом: офіційний MCP SDK (python-httpx), як у claude.ai.
 initialize → notifications/initialized → tools/list → tools/call; журнал без токена.
-Запуск: pip install mcp && python bridge/tests/test_connector.py"""
+Запуск: pip install "mcp>=1.30,<2" && python bridge/tests/test_connector.py"""
 import asyncio, json, os, socket, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 
