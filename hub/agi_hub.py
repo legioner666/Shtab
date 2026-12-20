@@ -59,7 +59,7 @@ EXECUTORS = {"Pocket AGI", "Claude", "GPT", "Власник"}
 PROJECTS = {"Pocket AGI", "ACOS", "Відео", "Ігри", "Lirnyk", "Sonic Control"}
 PRIORITIES = {"Високий", "Середній", "Низький"}
 SAFE_NAME = re.compile(r"^[^/\\\x00]{1,180}$")
-HUB_VERSION = "2.0.3"
+HUB_VERSION = "2.1.0"
 PROTOCOL = 2
 MAX_SKEW = 60                      # с: запит v2, старший (або «молодший») за це, відкидається
 IDEM_PATH = os.path.join(DD, "run", "hub_idempotency.json")
@@ -104,7 +104,7 @@ def _sig_candidates(sig):
 
 
 def verify_v2(token, method, raw_path, ts, sig, body, now=None):
-    """Повертає (True, "") або (False, людська причина)."""
+    """Повертає (True, ключ, яким підписано) або (False, людська причина)."""
     now = time.time() if now is None else now
     try:
         t = float(ts.strip())
@@ -129,7 +129,7 @@ def verify_v2(token, method, raw_path, ts, sig, body, now=None):
                     msg = sep.join((method.upper(), p, ts.strip(), bh)).encode()
                     mac = hmac.new(k.encode(), msg, hashlib.sha256).digest()
                     if any(hmac.compare_digest(mac, w) for w in want):
-                        return True, ""
+                        return True, k
     return False, "захищений режим: невірний підпис — перевір код спарювання (agi hub-pair)"
 
 
@@ -345,6 +345,7 @@ class Hub(BaseHTTPRequestHandler):
     token = ""
     auth_mode = ""
     _body = None
+    _reply_key = ""
 
     def log_message(self, *a):
         pass
@@ -353,6 +354,10 @@ class Hub(BaseHTTPRequestHandler):
         b = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("X-Hub-Protocol", str(PROTOCOL))
+        if self._reply_key:   # «Кадр» 0.3 перевіряє підпис відповіді: v2|<підпис запиту>|<nonce>|sha256(тіло)
+            sig, nonce = self.headers.get("X-Hub-Sig", "").strip(), self.headers.get("X-Hub-Nonce", "").strip()
+            msg = f"v2|{sig}|{nonce}|{hashlib.sha256(b).hexdigest()}".encode()
+            self.send_header("X-Hub-Reply", hmac.new(self._reply_key.encode(), msg, hashlib.sha256).hexdigest())
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(b)))
         self.end_headers()
@@ -391,6 +396,8 @@ class Hub(BaseHTTPRequestHandler):
             ok, why = verify_v2(self.token, method, self.path, self.headers.get("X-Hub-Ts", ""), sig, data)
             if ok:
                 self.auth_mode = "v2"
+                if self.headers.get("X-Hub-Nonce"):
+                    self._reply_key = why
                 return True
             self.send_json(401, {"error": why})
             return False
@@ -403,6 +410,7 @@ class Hub(BaseHTTPRequestHandler):
 
     def route(self, method):
         self._body = None
+        self._reply_key = ""
         if not self.authorized(method):
             return
         u = urllib.parse.urlparse(self.path)

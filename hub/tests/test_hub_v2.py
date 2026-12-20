@@ -174,6 +174,46 @@ class HubV2Test(unittest.TestCase):
         self.assertEqual(200, st, d)
         self.assertIn("4318c17e-165f-81a7-9369-000b75450d30", ns.CALLS[-1][0])
 
+    # --- «Кадр» 0.3: підпис відповіді (X-Hub-Nonce → X-Hub-Reply), як у Hub.kt ---
+    def kadr(self, method, path, body=b"", extra=None):
+        import uuid
+        ts, sig = sign(method, path, body)
+        nonce = str(uuid.uuid4())
+        st, d, r = self.req(method, path, body, {"X-Hub-Ts": ts, "X-Hub-Sig": sig, "X-Hub-Nonce": nonce,
+                                                 **({"Content-Type": "application/json; charset=utf-8"} if body else {}),
+                                                 **(extra or {})})
+        raw = json.dumps(d, ensure_ascii=False).encode()
+        return st, d, r, sig, nonce
+
+    def test_kadr_reply_signature(self):
+        st, d, r, sig, nonce = self.kadr("GET", "/api/ping")
+        self.assertEqual(200, st)
+        # перераховуємо так само, як Кадр: по сирих байтах відповіді
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        import uuid
+        ts, sig = sign("GET", "/api/ping")
+        nonce = str(uuid.uuid4())
+        c.request("GET", "/api/ping", headers={"X-Hub-Ts": ts, "X-Hub-Sig": sig, "X-Hub-Nonce": nonce})
+        resp = c.getresponse(); raw = resp.read(); c.close()
+        want = hmac.new(TOKEN.encode(), f"v2|{sig}|{nonce}|{hashlib.sha256(raw).hexdigest()}".encode(),
+                        hashlib.sha256).hexdigest()
+        self.assertEqual(want, resp.getheader("X-Hub-Reply"))
+
+    def test_kadr_create_with_request_id_once(self):
+        import uuid
+        rid = str(uuid.uuid4())
+        body = json.dumps({"title": "Сценарій · Rain", "body": "x", "executor": "GPT", "project": "Відео",
+                           "priority": "Середній", "episode_id": "ep-9", "request_id": rid}).encode()
+        a = self.kadr("POST", "/api/tasks", body, {"Idempotency-Key": rid})
+        b = self.kadr("POST", "/api/tasks", body, {"Idempotency-Key": rid})
+        self.assertEqual((200, 200), (a[0], b[0]))
+        self.assertEqual(a[1]["id"], b[1]["id"])
+        self.assertEqual(1, len(ns.CREATED))
+
+    def test_no_reply_header_without_nonce(self):
+        st, d, r = self.v2("GET", "/api/ping")
+        self.assertIsNone(r.getheader("X-Hub-Reply"))
+
     # --- файли через v2 ---
     def test_file_upload_v2(self):
         os.environ["HUB_FILES_BASE"] = ns.DD

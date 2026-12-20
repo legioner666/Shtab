@@ -28,14 +28,14 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-val Night=Color(0xFF0E1117)
-val Bar=Color(0xFF141820)
+val Night=Color(0xFF14161C)  // як Ink у «Штабі»
+val Bar=Color(0xFF1E2129)
 val CardBg=Color(0xFF1B202A)
 val Raised=Color(0xFF282F3C)
 val Edge=Color(0xFF333B49)
 val MainText=Color(0xFFFFFBF4)
 val Dim=Color(0xFFB2BBCB)
-val Gold=Color(0xFFFFBE68)
+val Gold=Color(0xFFE8C46A)  // як Gold у «Штабі»
 val Mint=Color(0xFF78DFC0)
 val Sky=Color(0xFF91C4FF)
 val Rose=Color(0xFFFF9C95)
@@ -117,7 +117,7 @@ fun dateText(time:Long):String = DateTimeFormatter.ofPattern("d MMM · HH:mm",Lo
     Row(Modifier.fillMaxWidth().selectableGroup().clip(Narrow).background(CardBg).padding(3.dp),horizontalArrangement=Arrangement.spacedBy(3.dp)) {
         labels.forEachIndexed { index,text ->
             val active=selected==index
-            Box(Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).background(if(active) Raised else Color.Transparent)
+            Box(Modifier.weight(if(labels.size==3 && androidx.compose.ui.platform.LocalDensity.current.fontScale>1.5f) listOf(.99f,1.22f,.79f)[index] else 1f).clip(RoundedCornerShape(12.dp)).background(if(active) Raised else Color.Transparent)
                 .selectable(active,enabled,Role.Tab) { onSelect(index) }.heightIn(min=48.dp).padding(horizontal=2.dp,vertical=6.dp),contentAlignment=Alignment.Center) {
                 Text(text,fontSize=14.sp,lineHeight=17.sp,fontWeight=if(active) FontWeight.Bold else FontWeight.Medium,
                     color=if(active) Gold else Dim, textAlign=TextAlign.Center)

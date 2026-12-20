@@ -34,15 +34,22 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 
 @Composable private fun Connect(vm:StudioModel) {
     var code by remember { mutableStateOf("") }
+    var old by rememberSaveable { mutableStateOf(false) }
+    val permission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        if(!allowed) vm.notice="Статуси доступні у Штабі"
+    }
     val clipboard=LocalClipboardManager.current
     Panel {
-        if(vm.connected) {
+        if(vm.paired) {
             Badge(if(vm.notion) "Штаб і Notion підключено" else "Notion недоступний",if(vm.notion) Mint else Gold)
-            if(!vm.notion) Hint("Перевірте доступ до Notion у Штабі й повторіть перевірку зв’язку.")
-            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically) {
-                TextButton({ vm.ping() },enabled=!vm.busy) { Text("Перевірити зв’язок") }
-                TextButton({ vm.disconnect() },enabled=!vm.busy){ Text("Від’єднати",color=Dim) }
-            }
+            Hint(if(!vm.connected) "Запустіть хаб і перевірте зв’язок. Щоб змінити код, спершу від’єднайте Штаб."
+                else "Оновлення під час відкриття й у фоні приблизно кожні 15 хвилин.")
+            Label(if(vm.legacy) "Сумісність v1 · повтор вимкнено" else "Захищене підключення v2",if(vm.legacy) Gold else Mint)
+            Secondary("Перевірити зв’язок",!vm.hubBusy,Icons.Default.Refresh) {vm.ping()}
+            if(android.os.Build.VERSION.SDK_INT>=33 && androidx.core.content.ContextCompat.checkSelfPermission(
+                androidx.compose.ui.platform.LocalContext.current,android.Manifest.permission.POST_NOTIFICATIONS)!=android.content.pm.PackageManager.PERMISSION_GRANTED)
+                TextButton({permission.launch(android.Manifest.permission.POST_NOTIFICATIONS)}) { Text("Дозволити сповіщення") }
+            TextButton({vm.disconnect()},enabled=!vm.hubBusy) {Text("Від’єднати",color=Dim)}
         } else {
             Subhead("Підключення до Штабу")
             Hint("1. У Termux виконайте команду")
@@ -57,10 +64,17 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
             }
             Hint("2. Введіть отриманий код на цьому телефоні.")
             OutlinedTextField(code,{code=it.trim().take(160)},Modifier.fillMaxWidth(),singleLine=true,
-                enabled=!vm.busy,label={Text("Код спарювання")},visualTransformation=PasswordVisualTransformation(),
+                enabled=!vm.hubBusy,label={Text("Код спарювання")},visualTransformation=PasswordVisualTransformation(),
                 keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Password),shape=Narrow)
-            Action("Підключити Штаб",Icons.Default.Lock,code.isNotBlank() && !vm.busy) { vm.pair(code); code="" }
-            Hint("Код діє до завершення сеансу. Зберігати його у файлах не потрібно.")
+            Row(Modifier.fillMaxWidth().clip(Narrow).clickable(!vm.hubBusy) { old=!old }.heightIn(min=48.dp),
+                horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically) {
+                Checkbox(old,null)
+                Text("Старий Штаб (v1)")
+            }
+            if(old) Hint("v1 передає код локальному хабу відкритим текстом. Повтор після обриву заблоковано.",Gold)
+            else Hint("Для захищеного режиму потрібне доповнення Штабу v2 у Termux.")
+            Action("Підключити Штаб",Icons.Default.Lock,code.isNotBlank() && !vm.hubBusy) { vm.pair(code,old) {code=""} }
+            Hint("Код зберігається зашифрованим на телефоні. Від’єднання стирає його.")
         }
     }
 }
@@ -102,14 +116,34 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 
 @Composable private fun TicketCard(vm:StudioModel,t:Ticket,link:Boolean) {
     val clipboard=LocalClipboardManager.current
+    var apply by remember {mutableStateOf(false)}
+    var dismiss by remember {mutableStateOf(false)}
+    if(apply) vm.base?.let { ApplyReply(vm,it,t) {apply=false} }
+    if(dismiss) Ask("Ви перевірили Notion?","Закриття прибере локальне очікування. Уже створене завдання залишиться в Notion. Новий запит може створити дублікат.","Закрити запит",{dismiss=false},true) {
+        dismiss=false;vm.dismiss(t)
+    }
     var full by rememberSaveable(t.id) { mutableStateOf(false) }
     Panel {
         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically) {
             Text(listOf(t.agent,t.code).filter { it.isNotBlank() }.joinToString(" · "),Modifier.weight(1f),color=Dim,fontSize=14.sp)
-            Badge(t.status,if(t.result.isBlank()) Sky else Mint)
+            Badge(if(t.pending) "Очікування" else t.status,if(t.result.isBlank()) Sky else Mint)
         }
         Subhead(t.title)
-        if(t.result.isNotBlank()) {
+        if(t.pending) {
+            if(!t.body.isNullOrBlank()) {
+                TextButton({full=!full}) {Text(if(full) "Сховати текст" else "Переглянути запит")}
+                if(full) SelectionContainer { Text(t.body) }
+            }
+            if(vm.sending==t.episodeId) Hint("Передаємо до Штабу…")
+            else {
+                Hint("Немає підтвердження. Перевірте Notion перед новим запитом.",Gold)
+                if(!t.legacy && !vm.legacy && vm.notion) Secondary("Повторити той самий запит",!vm.hubBusy) { vm.retry(t) }
+                if(t.legacy) Hint("Старий хаб не розрізняє повтори. Щоб уникнути дубля, повтор недоступний.")
+                TextButton({dismiss=true},enabled=!vm.hubBusy) {Text("Я перевірив Notion")}
+            }
+        } else if(t.result.isNotBlank()) {
+            if(!link && vm.studio.artifacts.none {it.source==t.id})
+                Action("Застосувати відповідь",Icons.Default.CheckCircle,!vm.busy) {apply=true}
             var clipped by remember(t.result) { mutableStateOf(false) }
             SelectionContainer { Text(t.result,color=MainText,fontSize=15.sp,lineHeight=22.sp,
                 maxLines=if(full) Int.MAX_VALUE else 5,overflow=TextOverflow.Ellipsis,
@@ -129,8 +163,8 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
                 }
             }
         } else Hint("Відповіді ще немає. Оновіть статус, щоб перевірити її.")
-        if(vm.connected && vm.notion) Secondary("Оновити статус",!vm.busy,Icons.Default.Refresh) { vm.updateTicket(t) }
-        if(link) TextButton({ vm.studio.episodes.find { it.id==t.episodeId }?.let { vm.open(it,2) } }) { Text("До серії") }
+        if(!t.pending && vm.connected && vm.notion) Secondary("Оновити статус",!vm.hubBusy,Icons.Default.Refresh) { vm.updateTicket(t) }
+        if(link) TextButton({ vm.studio.episodes.find { it.id==t.episodeId }?.let { vm.inbox(it) } }) { Text("До серії") }
     }
 }
 
@@ -166,7 +200,8 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
     if(brief==null) {
         if(tickets.isNotEmpty()) TicketCard(vm,tickets.first(),false)
         if(!vm.connected || !vm.notion) Connect(vm)
-        Secondary("Інше завдання",!vm.busy,Icons.Default.Add) { vm.brief=Brief() }
+        if(tickets.none {it.pending}) Secondary(if(vm.hasBrief(e.id)) "Продовжити чернетку" else "Інше завдання",
+            !vm.busy && !vm.hubBusy,Icons.Default.Add) { vm.resumeBrief(e.id) }
         tickets.drop(1).forEach { key(it.id) { TicketCard(vm,it,false) } }
         return
     }
@@ -175,7 +210,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
     var replace by remember { mutableStateOf<Brief?>(null) }
     val order=brief.render(e)
     val online=vm.connected && vm.notion
-    val enabled=!vm.busy
+    val enabled=!vm.busy && vm.sending!=e.id
     val clipboard=LocalClipboardManager.current
     fun choose(next:Brief) {
         if(brief.edited) replace=next else { vm.brief=next;editing=false }
@@ -245,11 +280,14 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
             confirmButton={TextButton({
                 review=null
                 if(online) vm.send(item) else editing=true
-            },enabled=enabled) { Text(if(online) "Передати" else "Редагувати") }})
+            },enabled=enabled && !vm.hubBusy) { Text(if(online) "Передати" else "Редагувати") }})
     }
 }
 
 @Composable fun Settings(vm:StudioModel) {
+    val diagnostic=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        if(uri!=null) vm.diagnostic(uri)
+    }
     val export=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if(uri!=null) vm.export(uri)
     }
@@ -263,13 +301,18 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
         Panel {
             Label("Резервна копія",Gold)
             Text("Картки та журнал",fontSize=19.sp,fontWeight=FontWeight.Bold)
-            Hint("Файл JSON містить тексти, включно з приватними примітками, посилання й до 500 подій. Збережіть його в надійному місці.")
+            Hint("Файл JSON містить тексти, включно з приватними примітками, матеріали, посилання й увесь журнал. Збережіть його в надійному місці.")
             Hint("Відео, обкладинки, завдання Штабу й код спарювання в копію не входять.")
             Action("Експортувати",Icons.Default.Create,!vm.busy && vm.studio.episodes.isNotEmpty()) { export.launch("Kadr-${LocalDate.now()}.json") }
             Secondary("Імпортувати копію",!vm.busy) { confirm=true }
         }
         Panel {
-            Label("Кадр · 0.2.0",Mint)
+            Label("Діагностика",Mint)
+            Hint("Останні 20 збоїв без вмісту карток, текстів помилок і кодів доступу.")
+            Secondary("Експортувати діагностику",!vm.busy) { diagnostic.launch("Kadr-log.txt") }
+        }
+        Panel {
+            Label("Кадр · 0.3.0",Mint)
             Hint("Серії зберігаються у приватній базі SQLite. Перед видаленням застосунку експортуйте картки. Якщо перемістити оригінал файлу, можливо, доведеться вибрати його знову.")
             Hint("Публікація відео виконується вручну. Вебстудія має окрему бібліотеку.")
         }
@@ -277,4 +320,33 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
     if(confirm) Ask("Імпортувати картки?","Додадуться лише відсутні серії. Для них слід повторно вибрати файли та підтвердити готовність.","Обрати файл",{confirm=false}) {
         confirm=false;restore.launch(arrayOf("application/json","text/plain"))
     }
+}
+
+fun Studio.response(id:String)=tickets.firstOrNull { t ->
+    t.episodeId==id && t.result.isNotBlank() && artifacts.none { it.source==t.id }
+}
+
+@Composable fun ApplyReply(vm:StudioModel,e:Episode,t:Ticket,dismiss:()->Unit) {
+    val meta=t.type==Template.META
+    val parsed=remember(t.result) {Metadata.parse(t.result)}
+    var desc by rememberSaveable(t.id) {mutableStateOf(parsed.description)}
+    var tags by rememberSaveable(t.id) {mutableStateOf(parsed.tags)}
+    val data=Metadata(desc,tags)
+    AlertDialog(onDismissRequest=dismiss,containerColor=CardBg,title={ Text(t.type.label) },
+        text={Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(10.dp)) {
+            if(meta) {
+                Hint("Збереження замінить поля серії й скине попередню перевірку.")
+                if(!parsed.valid) { Hint("Перевірте формат відповіді та заповніть поля.",Gold); SelectionContainer { Text(t.result) } }
+                Field(desc,"Опис",10000,4) {desc=it}
+                Field(tags,"Теги через кому",1800,2) {tags=it}
+            } else {
+                Hint("Відповідь буде збережено в картці «${e.title}».")
+                SelectionContainer { Text(t.result) }
+            }
+        }},
+        dismissButton={TextButton(dismiss){ Text("Скасувати") }},
+        confirmButton={TextButton({
+            if(meta) vm.applyMeta(e,t,data) else vm.keep(t)
+            dismiss()
+        },enabled=!vm.busy && (!meta || data.valid)) {Text(if(meta) "Зберегти поля" else "Зберегти в серії")}})
 }

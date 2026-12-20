@@ -61,6 +61,7 @@ data class Episode(
 
 sealed interface Change {
     data class Edit(val draft: Episode) : Change
+    data class Review(val mask:Int, val approve:Boolean):Change
     data class Mark(val state: Int) : Change
     data class Move(val to: Stage) : Change
     data class Issue(val text: String) : Change
@@ -82,10 +83,20 @@ fun Episode.transition(action: Change, now: Long, verify: (Episode) -> Unit): Pa
             val edited = copy(title=d.title.trim(), description=d.description, tags=d.tags, channel=d.channel,
                 rights=d.rights, notes=d.notes, cover=d.cover, video=d.video)
             val changed = edited.copy(notes=notes) != this
-            if (changed) edited.copy(checks=0, approvedAt=0,
+            if(changed && stage==Stage.PUBLISHED) edited.copy(checks=0) to "Змінено після публікації"
+            else if (changed || (d.approvedAt==0L && approvedAt!=0L && stage!=Stage.PUBLISHED)) edited.copy(checks=0, approvedAt=0,
                 stage=if (stage == Stage.IDEA || stage == Stage.WORK) stage else Stage.REVIEW) to
                 if (rev == 0L) "Створено серію" else "Матеріали оновлено. Перевірте їх знову"
             else edited to "Примітки оновлено"
+        }
+        is Change.Review -> {
+            require(stage!=Stage.PUBLISHED && action.mask in 0..7) { "Цю серію не можна перевірити" }
+            val marked=copy(checks=action.mask,approvedAt=0L,stage=Stage.REVIEW)
+            val (checked,message)=marked.transition(Change.Check,now,verify)
+            if(action.approve) {
+                require(checked.stage==Stage.READY) { "Завершіть перевірку всіх матеріалів" }
+                checked.copy(stage=Stage.APPROVED,approvedAt=now) to "Перевірено й підтверджено власником"
+            } else checked to message
         }
         is Change.Mark -> {
             require(stage != Stage.PUBLISHED && action.state in 0..7) { "Перевірка недоступна" }

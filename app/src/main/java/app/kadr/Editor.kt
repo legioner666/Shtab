@@ -2,8 +2,12 @@ package app.kadr
 
 import android.content.Intent
 import android.net.Uri
-import android.widget.MediaController
-import android.widget.VideoView
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.PlayerView
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
@@ -36,6 +40,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.List
 
 @Composable fun Editor(vm:StudioModel,e:Episode,exit:()->Unit) {
+    var apply by remember { mutableStateOf<Ticket?>(null) }
     var deleting by remember { mutableStateOf(false) }
     val new=e.rev==0L
     val focused=WindowInsets.ime.getBottom(androidx.compose.ui.platform.LocalDensity.current)>0
@@ -94,9 +99,11 @@ import androidx.compose.material.icons.automirrored.filled.List
                 Spacer(Modifier.height(12.dp))
             } else if(vm.section==0 && !focused) {
                 val hasTask=vm.studio.tickets.any { it.episodeId==e.id }
+                val response=vm.studio.response(e.id)
                 val start=e.count==1 && e.stage==Stage.IDEA && !hasTask
                 when {
                     vm.group!=null -> Secondary("До картки",!vm.busy) { vm.group=null }
+                    response!=null -> Action("Застосувати відповідь",Icons.Default.CheckCircle,!vm.busy) {apply=response}
                     start -> Action("Підготувати сценарій",Icons.Default.Edit,!vm.busy) { vm.section=2 }
                     else -> Action("До перевірки",Icons.Default.CheckCircle,!vm.busy) { vm.section=1 }
                 }
@@ -104,6 +111,7 @@ import androidx.compose.material.icons.automirrored.filled.List
             }
         }
     }
+    apply?.let { ApplyReply(vm,e,it) {apply=null} }
     if(deleting) Ask("Видалити серію?","Картку, її журнал і локальні зв’язки із завданнями буде видалено. Файли й завдання в Штабі залишаться.","Видалити",{deleting=false},true) {
         deleting=false;vm.remove()
     }
@@ -152,11 +160,20 @@ import androidx.compose.material.icons.automirrored.filled.List
 @Composable private fun Overview(vm:StudioModel,e:Episode) {
     val d=vm.draft
     Row(Modifier.fillMaxWidth().padding(vertical=2.dp),horizontalArrangement=Arrangement.spacedBy(14.dp),verticalAlignment=Alignment.CenterVertically) {
-        Thumb(vm,d.cover,Modifier.size(88.dp,96.dp),d.channel)
+        Thumb(vm,d.cover,Modifier.width(coverWidth()).heightIn(min=96.dp).then(if(d.cover.present) Modifier.height(96.dp) else Modifier),d.channel)
         Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(8.dp)) {
             Label(d.channel.label,d.channel.color)
             Badge(e.stage.label,e.stage.color)
             Hint("Матеріали · ${d.count}/6")
+        }
+    }
+    vm.studio.artifacts.filter {it.episodeId==e.id}.forEach { a ->
+        var expanded by rememberSaveable(a.id) { mutableStateOf(false) }
+        Panel {
+            TextButton({expanded=!expanded}) {
+                Text((Template.entries.find { it.name==a.kind }?.label ?: "Матеріал")+" · "+if(expanded) "Згорнути" else "Відкрити")
+            }
+            if(expanded) SelectionContainer { Text(a.text) }
         }
     }
     val ticket=vm.studio.tickets.firstOrNull { it.episodeId==e.id }
@@ -165,7 +182,7 @@ import androidx.compose.material.icons.automirrored.filled.List
             .padding(14.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)) {
             Icon(Icons.Default.MailOutline,null,tint=Mint)
             Column(Modifier.weight(1f)) {
-                Label(if(ticket.result.isBlank()) "Штаб · ${ticket.status}" else "Є відповідь від ${ticket.agent}",Mint)
+                Label(if(ticket.result.isBlank()) if(ticket.pending) "Очікуємо підтвердження" else "Штаб · ${ticket.status}" else "Є відповідь від ${ticket.agent}",Mint)
                 Text(ticket.title,maxLines=2,overflow=TextOverflow.Ellipsis)
             }
             Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight,null,tint=Mint)
@@ -186,7 +203,7 @@ import androidx.compose.material.icons.automirrored.filled.List
                     !d.requirements[2].second -> "Додати теги"
                     else -> d.description
                 }
-                Group.RIGHTS -> Icons.Default.CheckCircle to d.rights.ifBlank { "Вказати джерела матеріалів" }
+                Group.RIGHTS -> (if(d.rights.isBlank()) Icons.Default.Info else Icons.Default.CheckCircle) to d.rights.ifBlank { "Вказати джерела матеріалів" }
                 Group.NOTES -> Icons.Default.Lock to if(d.notes.isBlank()) "Тільки на телефоні" else "Нотатку збережено в картці"
             }
             if(index>0) HorizontalDivider(Modifier.padding(start=60.dp),color=Edge)
@@ -195,7 +212,7 @@ import androidx.compose.material.icons.automirrored.filled.List
                 Icon(icon,null,tint=if(g==Group.NOTES) Dim else Gold)
                 Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(3.dp)) {
                     Text(g.label,fontWeight=FontWeight.Medium)
-                    Text(subtitle,color=Dim,fontSize=14.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
+                    Text(subtitle,color=Dim,fontSize=14.sp,maxLines=if(androidx.compose.ui.platform.LocalDensity.current.fontScale>1.5f) 3 else 1,overflow=TextOverflow.Ellipsis)
                 }
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight,null,tint=Dim)
             }
@@ -240,7 +257,7 @@ import androidx.compose.material.icons.automirrored.filled.List
     val picker=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if(uri!=null) vm.attach(uri,video)
     }
-    var watching by remember { mutableStateOf(false) }
+    var watching by rememberSaveable(file.uri) { mutableStateOf(false) }
     Panel {
         Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)) {
             if(!video && file.present) Thumb(vm,file,Modifier.size(74.dp))
@@ -264,16 +281,34 @@ import androidx.compose.material.icons.automirrored.filled.List
         var failed by remember { mutableStateOf(false) }
         Box(Modifier.fillMaxSize().background(Color.Black).safeDrawingPadding(),contentAlignment=Alignment.Center) {
             if(failed) Hint("Не вдалося відкрити відео. Перевірте файл або формат.",Rose)
-            else AndroidView(factory={ context ->
-                VideoView(context).apply {
-                    val controls=MediaController(context)
-                    controls.setAnchorView(this)
-                    setMediaController(controls)
-                    setOnErrorListener { _,_,_ -> failed=true;true }
-                    setVideoURI(Uri.parse(file.uri))
-                    start()
+            else {
+                val context=LocalContext.current
+                val player=remember(file.uri) { ExoPlayer.Builder(context.applicationContext).build() }
+                var play by rememberSaveable(file.uri) { mutableStateOf(true) }
+                var position by rememberSaveable(file.uri) { mutableLongStateOf(0L) }
+                val lifecycle=androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+                DisposableEffect(player,lifecycle) {
+                    val listener=object:Player.Listener {
+                        override fun onPlayerError(error:PlaybackException) { failed=true }
+                    }
+                    val observer=androidx.lifecycle.LifecycleEventObserver { _,event ->
+                        if(event==androidx.lifecycle.Lifecycle.Event.ON_PAUSE) {
+                            position=player.currentPosition;play=player.playWhenReady;player.pause()
+                        }
+                        if(event==androidx.lifecycle.Lifecycle.Event.ON_RESUME) player.playWhenReady=play
+                    }
+                    player.addListener(listener)
+                    player.setMediaItem(MediaItem.fromUri(Uri.parse(file.uri)),position)
+                    player.prepare();player.playWhenReady=play
+                    lifecycle.addObserver(observer)
+                    onDispose { lifecycle.removeObserver(observer);player.removeListener(listener);player.release() }
                 }
-            },modifier=Modifier.fillMaxWidth().wrapContentHeight(),onRelease={ it.stopPlayback() })
+                LaunchedEffect(player) {
+                    while(true) {kotlinx.coroutines.delay(500);position=player.currentPosition}
+                }
+                AndroidView(factory={ PlayerView(it).apply { this.player=player } },
+                    modifier=Modifier.fillMaxSize(),onRelease={it.player=null})
+            }
             IconButton({watching=false},Modifier.align(Alignment.TopEnd)) { Icon(Icons.Default.Close,"Закрити відео",tint=Color.White) }
         }
     }
@@ -289,6 +324,7 @@ import androidx.compose.material.icons.automirrored.filled.List
 
 @Composable private fun Review(vm:StudioModel,e:Episode) {
     if(vm.dirty) { Hint("Збережіть матеріали перед перевіркою.",Gold);return }
+    var checks by rememberSaveable(e.rev) {mutableIntStateOf(e.checks)}
     var approve by remember { mutableStateOf(false) }
     var publish by remember { mutableStateOf(false) }
     var url by rememberSaveable { mutableStateOf("") }
@@ -303,7 +339,9 @@ import androidx.compose.material.icons.automirrored.filled.List
         if(e.count<6) {
             Hint("Заповнено ${e.count} із 6. Натисніть відсутній пункт, щоб додати його.")
         }
-        if(e.stage==Stage.READY) Action("Підтвердити готовність",Icons.Default.CheckCircle,!vm.busy) { approve=true }
+        if(e.count==6 && e.stage!=Stage.APPROVED && e.stage!=Stage.PUBLISHED) {
+            Action("Перевірити й підтвердити",Icons.Default.CheckCircle,!vm.busy) { approve=true }
+        }
         if(e.stage==Stage.APPROVED) {
             Hint("Опублікуйте відео самостійно та вставте посилання. Кадр лише збереже запис.")
             Field(url,"HTTPS-посилання",2048,1,!vm.busy) { url=it }
@@ -325,17 +363,18 @@ import androidx.compose.material.icons.automirrored.filled.List
     }
     Panel {
         Label("Ручна перевірка")
-        val enabled=!vm.busy && e.stage!=Stage.PUBLISHED
+        val enabled=!vm.busy && e.stage!=Stage.PUBLISHED && e.stage!=Stage.APPROVED
         reviews.forEachIndexed { index,text ->
             val mask=1 shl index
-            Row(Modifier.fillMaxWidth().clip(Narrow).toggleable(e.checks and mask != 0,enabled,androidx.compose.ui.semantics.Role.Checkbox) { vm.commit(Change.Mark(e.checks xor mask)) }
+            Row(Modifier.fillMaxWidth().clip(Narrow).toggleable(checks and mask != 0,enabled,androidx.compose.ui.semantics.Role.Checkbox) { checks=checks xor mask }
                 .heightIn(min=48.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)) {
-                Checkbox(checked=e.checks and mask != 0,onCheckedChange=null,enabled=enabled)
+                Checkbox(checked=checks and mask != 0,onCheckedChange=null,enabled=enabled)
                 Text(text)
             }
         }
-        if(e.stage in manualStages) Action("Перевірити готовність",Icons.Default.Check,!vm.busy) { vm.commit(Change.Check) }
-        else if(enabled) Hint("Зміна позначок поверне серію на перевірку.")
+        if(enabled) Action("Перевірити готовність",Icons.Default.Check,!vm.busy) {
+            if(e.count==6 && checks==7) approve=true else vm.commit(Change.Review(checks,false))
+        }
     }
     if(e.stage!=Stage.PUBLISHED) Box {
         Secondary("Перемістити на етап",!vm.busy) { menu=true }
@@ -348,10 +387,10 @@ import androidx.compose.material.icons.automirrored.filled.List
     if(!showIssue) Secondary("Додати зауваження",!vm.busy) { showIssue=true }
     else {
         Field(issue,"Зауваження",2000,3,!vm.busy) { issue=it }
-        Action("Записати в журнал",enabled=issue.isNotBlank() && !vm.busy) {vm.commit(Change.Issue(issue));showIssue=false;issue=""}
+        Action("Записати в журнал",enabled=issue.isNotBlank() && !vm.busy) {vm.commit(Change.Issue(issue)) {showIssue=false;issue=""}}
     }
-    if(approve) Ask("Підтвердити готовність?","Ви перевірили серію «${e.title}» і права на всі матеріали. Відео залишиться на телефоні.","Підтвердити",{approve=false}) {
-        approve=false;vm.commit(Change.Approve)
+    if(approve) Ask("Підтвердити готовність?","Підтверджую, що перевірив усі три пункти для «${e.title}»\n\n"+reviews.joinToString("\n") { "• $it" }+"\n\nВідео залишиться на телефоні.","Підтвердити все",{approve=false}) {
+        approve=false;vm.commit(Change.Review(7,true))
     }
     if(publish) Ask("Записати публікацію?","Ви вже опублікували цю серію за посиланням\n$url","Записати",{publish=false}) {
         publish=false;vm.commit(Change.Published(url))

@@ -52,7 +52,7 @@ internal val Ink = Color(0xFF14161C)
 internal val Panel = Color(0xFF1E2129)
 internal val Muted = Color(0xFF9AA0AC)
 
-private val Colors = darkColorScheme(
+internal val Colors = darkColorScheme(
     primary = Gold, onPrimary = Ink, background = Ink, onBackground = Color(0xFFECECEC),
     surface = Panel, onSurface = Color(0xFFECECEC), surfaceVariant = Color(0xFF2A2E38),
     onSurfaceVariant = Muted, secondaryContainer = Color(0xFF3A3424), onSecondaryContainer = Gold,
@@ -78,6 +78,26 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
+    override fun onStart() {
+        super.onStart()
+        studio.foreground()
+    }
+
+    /** Сповіщення «Кадру» («Готово: …») відкриває вкладку «Відео» з потрібною серією. */
+    private val openVideo = mutableStateOf(0)
+    private fun route(source: Intent?) {
+        if (source?.action == app.kadr.StatusSync.OPEN) {
+            source.getStringExtra("episode")?.let(studio::openFromNotice)
+            source.removeExtra("episode")
+            openVideo.value++
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        route(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -90,21 +110,69 @@ class MainActivity : ComponentActivity() {
                 requestPermissions(arrayOf(permission), 1)
             }
         }
+        if (savedInstanceState == null) route(intent)
         val hub = Hub(this)
         val bridge = Bridge(this)
-        setContent { MaterialTheme(colorScheme = Colors) { App(hub, bridge, studio) } }
+        setContent { MaterialTheme(colorScheme = Colors) { App(hub, bridge, studio, openVideo.value) } }
     }
 }
 
-enum class Tab(val label: String) { INBOX("Від мене"), CHAT("Розмова"), TASKS("Задачі"), VIDEO("Відео"), AGI("Pocket AGI"), FILES("Файли"), ACCESS("Доступи"), SETTINGS("Налашт.") }
+enum class Tab(val label: String) {
+    INBOX("Від мене"), CHAT("Розмова"), TASKS("Задачі"), VIDEO("Відео"), MORE("Ще"),
+    AGI("Pocket AGI"), FILES("Файли"), ACCESS("Доступи"), SETTINGS("Налаштування");
+    val primary get() = ordinal <= MORE.ordinal
+}
+
+fun tabIcon(t: Tab) = when (t) {
+    Tab.INBOX -> Icons.Filled.Notifications
+    Tab.CHAT -> Icons.Filled.Face
+    Tab.TASKS -> Icons.Filled.List
+    Tab.VIDEO -> Icons.Filled.PlayArrow
+    Tab.MORE -> Icons.Filled.Menu
+    Tab.AGI -> Icons.Filled.Home
+    Tab.FILES -> Icons.Filled.Email
+    Tab.ACCESS -> Icons.Filled.Lock
+    Tab.SETTINGS -> Icons.Filled.Settings
+}
+
+/** «Ще»: рідше потрібні розділи замість восьми іконок без підписів у нижній панелі. */
+@Composable
+fun MoreScreen(open: (Tab) -> Unit) {
+    val hints = mapOf(
+        Tab.AGI to "Стан системи, панель підтвердження планів",
+        Tab.FILES to "Папка Download/AI на телефоні",
+        Tab.ACCESS to "Які ШІ бачать телефон, журнал їхніх дій",
+        Tab.SETTINGS to "Спарювання зі Штабом, сповіщення",
+    )
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        Header("Ще")
+        hints.forEach { (t, hint) ->
+            Card(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp).clickable { open(t) },
+                colors = CardDefaults.cardColors(containerColor = Panel, contentColor = Color(0xFFECECEC)),
+            ) {
+                Row(Modifier.padding(16.dp).heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(tabIcon(t), null, tint = Gold)
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(t.label, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                        Text(hint, color = Muted, fontSize = 13.sp)
+                    }
+                    Icon(Icons.Filled.KeyboardArrowRight, null, tint = Muted)
+                }
+            }
+        }
+    }
+}
 
 @Composable
-fun App(hub: Hub, bridge: Bridge, studio: app.kadr.StudioModel) {
+fun App(hub: Hub, bridge: Bridge, studio: app.kadr.StudioModel, openVideo: Int = 0) {
     var tab by rememberSaveable { mutableStateOf(if (hub.token.isBlank()) Tab.SETTINGS else Tab.CHAT) }
     var showPanel by remember { mutableStateOf(false) }
     var inbox by remember { mutableStateOf(0) }
     var touched by rememberSaveable { mutableStateOf(false) }
     val snack = remember { SnackbarHostState() }
+    LaunchedEffect(openVideo) { if (openVideo > 0) { tab = Tab.VIDEO; touched = true } }
     // Є що вирішити — Штаб відкривається одразу на «Від мене»
     LaunchedEffect(Unit) {
         while (true) {
@@ -115,6 +183,7 @@ fun App(hub: Hub, bridge: Bridge, studio: app.kadr.StudioModel) {
         }
     }
 
+    BackHandler(enabled = !tab.primary) { tab = Tab.MORE }
     if (showPanel) {
         PanelScreen(hub.panelUrl) { showPanel = false }
         return
@@ -124,25 +193,17 @@ fun App(hub: Hub, bridge: Bridge, studio: app.kadr.StudioModel) {
         snackbarHost = { SnackbarHost(snack) },
         bottomBar = {
             NavigationBar(containerColor = Panel) {
-                Tab.entries.forEach { t ->
+                Tab.entries.filter { it.primary }.forEach { t ->
+                    val selected = tab == t || (t == Tab.MORE && !tab.primary)
                     NavigationBarItem(
-                        selected = tab == t, onClick = { tab = t; touched = true },
-                        alwaysShowLabel = false,
+                        selected = selected, onClick = { tab = t; touched = true },
+                        alwaysShowLabel = true,
                         icon = {
-                            BadgedBox(badge = { if (t == Tab.INBOX && inbox > 0) Badge { Text("$inbox") } }) { Icon(
-                                when (t) {
-                                    Tab.INBOX -> Icons.Filled.Notifications
-                                    Tab.CHAT -> Icons.Filled.Face
-                                    Tab.TASKS -> Icons.Filled.List
-                                    Tab.VIDEO -> Icons.Filled.PlayArrow
-                                    Tab.AGI -> Icons.Filled.Home
-                                    Tab.FILES -> Icons.Filled.Email
-                                    Tab.ACCESS -> Icons.Filled.Lock
-                                    Tab.SETTINGS -> Icons.Filled.Settings
-                                }, contentDescription = t.label
-                            ) }
+                            BadgedBox(badge = { if (t == Tab.INBOX && inbox > 0) Badge { Text("$inbox") } }) {
+                                Icon(tabIcon(t), contentDescription = t.label)
+                            }
                         },
-                        label = { Text(t.label, fontSize = 10.sp, maxLines = 1) },
+                        label = { Text(t.label, fontSize = 11.sp, maxLines = 1) },
                     )
                 }
             }
@@ -153,6 +214,7 @@ fun App(hub: Hub, bridge: Bridge, studio: app.kadr.StudioModel) {
                 Tab.INBOX -> InboxScreen(hub, bridge, snack, openChat = { tab = Tab.CHAT }) { inbox = it }
                 Tab.CHAT -> ChatScreen(hub, snack)
                 Tab.TASKS -> TasksScreen(hub, snack)
+                Tab.MORE -> MoreScreen { tab = it }
                 Tab.VIDEO -> MaterialTheme(colorScheme = app.kadr.palette) { app.kadr.Kadr(studio, hub.token) }
                 Tab.AGI -> AgiScreen(hub, snack) { showPanel = true }
                 Tab.FILES -> FilesScreen(hub, snack)
