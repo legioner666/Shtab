@@ -43,7 +43,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "6.4.0"
+VERSION = "6.4.1"
 HOME = Path("~").expanduser()
 CONF = HOME / ".pocket_mcp_agents.json"
 ADMIN_FILE = HOME / ".pocket_mcp_admin"
@@ -189,9 +189,18 @@ class Agent:
         self.default = self.read[0] if self.read else HOME
 
 
+DOMAIN_FILE = HOME / ".pocket_mcp_domain"  # постійна адреса (ngrok dev domain); є файл — тунель ngrok
+
+
 def public_url(conf):
     if conf.get("public_url"):
         return conf["public_url"].rstrip("/")
+    try:
+        dom = DOMAIN_FILE.read_text().strip().removeprefix("https://").strip("/")
+        if dom:
+            return "https://" + dom
+    except OSError:
+        pass
     try:
         found = re.findall(r"https://[a-z0-9-]+\.trycloudflare\.com", TUNNEL_LOG.read_text(errors="replace"))
         return found[-1] if found else ""
