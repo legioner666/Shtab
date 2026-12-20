@@ -1,0 +1,482 @@
+#!/usr/bin/env python3
+"""Pocket AGI hub — локальний API для додатка «Штаб».
+
+Слухає лише 127.0.0.1 (інші пристрої в мережі його не бачать).
+Авторизація (код спарювання: agi hub-pair):
+  v1  заголовок X-Hub-Token: <код>                     (старий режим, лишається запасним)
+  v2  X-Hub-Ts: <unix-час> і X-Hub-Sig: HMAC-SHA256(код, METHOD|PATH|TS|sha256(тіло))
+      — «захищений режим»: сам код не передається; запит старший за 60 с відкидається.
+Ключ Notion лишається в Termux; додаток його ніколи не отримує.
+Шляхи /api/v2/... — синоніми /api/... . POST /api/tasks приймає Idempotency-Key
+(повтор із тим самим ключем повертає вже створену задачу) і episode_id.
+
+GET  /api/ping                    перевірка зв'язку
+GET  /api/status                  agi status + agi stats
+GET  /api/tasks                   останні задачі з бази «Завдання ШІ»
+GET  /api/tasks/<id>              задача: поля, опис
+POST /api/tasks                   нова задача {title, body, executor, project, priority}
+GET  /api/files                   файли робочої папки Download/AI
+GET  /api/files/<name>            завантажити файл
+POST /api/files?name=<name>       вивантажити файл (тіло — вміст)
+GET  /api/chat                    спільна розмова (останні повідомлення)
+POST /api/chat                    нове повідомлення від власника {text, to}
+"""
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import notion_sync as ns  # noqa: E402
+
+E = os.environ
+AGI, DD = ns.AGI, ns.DD
+PORT = int(E.get("HUB_PORT", "8091"))
+TOKEN_PATH = os.path.join(DD, "run", "hub_token")
+MAX_UPLOAD = 25 * 1024 * 1024
+EXECUTORS = {"Pocket AGI", "Claude", "GPT", "Власник"}
+PROJECTS = {"Pocket AGI", "ACOS", "Відео", "Ігри", "Lirnyk", "Sonic Control"}
+PRIORITIES = {"Високий", "Середній", "Низький"}
+SAFE_NAME = re.compile(r"^[^/\\\x00]{1,180}$")
+HUB_VERSION = "2.0.0"
+PROTOCOL = 2
+MAX_SKEW = 60                      # с: запит v2, старший (або «молодший») за це, відкидається
+IDEM_PATH = os.path.join(DD, "run", "hub_idempotency.json")
+IDEM_TTL = 7 * 24 * 3600
+IDEM_MAX = 2000
+IDEM_KEY = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
+EPISODE_ID = re.compile(r"^[A-Za-z0-9._:-]{1,100}$")
+_idem_lock = threading.Lock()
+
+
+def hub_token():
+    os.makedirs(os.path.dirname(TOKEN_PATH), exist_ok=True)
+    if not os.path.exists(TOKEN_PATH):
+        old = os.umask(0o077)
+        try:
+            with open(TOKEN_PATH, "w") as f:
+                f.write(secrets.token_hex(4).upper() + "-" + secrets.token_hex(4).upper() + "\n")
+        finally:
+            os.umask(old)
+    with open(TOKEN_PATH) as f:
+        return f.read().strip()
+
+
+def _b64(b):
+    return base64.b64encode(b).decode()
+
+
+def _sig_candidates(sig):
+    """Підпис можна надіслати в hex або base64 (звичайний чи url-safe)."""
+    s = sig.strip()
+    out = set()
+    if re.fullmatch(r"[0-9a-fA-F]{64}", s):
+        out.add(bytes.fromhex(s))
+    for dec in (base64.b64decode, base64.urlsafe_b64decode):
+        try:
+            b = dec(s + "=" * (-len(s) % 4))
+            if len(b) == 32:
+                out.add(b)
+        except Exception:
+            pass
+    return out
+
+
+def verify_v2(token, method, raw_path, ts, sig, body, now=None):
+    """Повертає (True, "") або (False, людська причина)."""
+    now = time.time() if now is None else now
+    try:
+        t = float(ts.strip())
+    except (ValueError, AttributeError):
+        return False, "захищений режим: немає часу запиту (X-Hub-Ts)"
+    if t > 1e12:                     # мілісекунди
+        t /= 1000
+    if abs(now - t) > MAX_SKEW:
+        return False, "захищений режим: запит застарів — перевір час на телефоні або повтори"
+    want = _sig_candidates(sig or "")
+    if not want:
+        return False, "захищений режим: підпис у невідомому форматі (X-Hub-Sig)"
+    u = urllib.parse.urlsplit(raw_path)
+    paths = {raw_path, u.path, urllib.parse.unquote(u.path)}
+    h = hashlib.sha256(body or b"")
+    hashes = {h.hexdigest(), _b64(h.digest())}
+    keys = {token, token.upper(), token.lower()}
+    for k in keys:
+        for p in paths:
+            for bh in hashes:
+                for sep in ("|", "\n"):
+                    msg = sep.join((method.upper(), p, ts.strip(), bh)).encode()
+                    mac = hmac.new(k.encode(), msg, hashlib.sha256).digest()
+                    if any(hmac.compare_digest(mac, w) for w in want):
+                        return True, ""
+    return False, "захищений режим: невірний підпис — перевір код спарювання (agi hub-pair)"
+
+
+def _idem_load():
+    try:
+        with open(IDEM_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _idem_save(d):
+    os.makedirs(os.path.dirname(IDEM_PATH), exist_ok=True)
+    now = time.time()
+    d = {k: v for k, v in d.items() if now - v.get("time", 0) < IDEM_TTL}
+    if len(d) > IDEM_MAX:
+        d = dict(sorted(d.items(), key=lambda kv: kv[1].get("time", 0))[-IDEM_MAX:])
+    tmp = IDEM_PATH + ".tmp"
+    old = os.umask(0o077)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+        os.replace(tmp, IDEM_PATH)
+    finally:
+        os.umask(old)
+
+
+def create_task_once(d, key):
+    """Створити задачу не більше одного разу на ключ ідемпотентності."""
+    if not key:
+        return create_task(d)
+    if not IDEM_KEY.match(key):
+        raise ValueError("недопустимий Idempotency-Key")
+    with _idem_lock:
+        store = _idem_load()
+        hit = store.get(key)
+        if hit and time.time() - hit.get("time", 0) < IDEM_TTL:
+            res = dict(hit["result"])
+            res["replayed"] = True
+            return res
+        res = create_task(d)
+        store[key] = {"time": time.time(), "result": res}
+        try:
+            _idem_save(store)
+        except OSError as e:
+            ns.log(f"додаток «Штаб»: не вдалося зберегти ключ повтору ({e.__class__.__name__})")
+        return res
+
+
+def files_dir():
+    """Робоча папка Download/AI (або Download/Al — назва на телефоні неоднозначна)."""
+    base = os.path.expanduser(E.get("HUB_FILES_BASE", "~/storage/downloads"))
+    for n in ("AI", "Al"):
+        p = os.path.join(base, n)
+        if os.path.isdir(p):
+            return p
+    p = os.path.join(base, "AI")
+    os.makedirs(p, exist_ok=True)
+    return p
+
+
+def safe_path(name):
+    if not SAFE_NAME.match(name) or name in (".", "..") or name.startswith("."):
+        raise ValueError("недопустима назва файлу")
+    d = os.path.realpath(files_dir())
+    p = os.path.realpath(os.path.join(d, name))
+    if os.path.dirname(p) != d:
+        raise ValueError("недопустима назва файлу")
+    return p
+
+
+def prop_text(p):
+    t = p.get("type")
+    v = p.get(t)
+    if t in ("title", "rich_text"):
+        return ns.plain(v)
+    if t in ("select", "status"):
+        return (v or {}).get("name", "")
+    if t == "unique_id":
+        return f"{v.get('prefix') or ''}-{v.get('number')}".lstrip("-") if v else ""
+    if t == "created_time":
+        return v or ""
+    return ""
+
+
+def task_summary(page):
+    props = {k: prop_text(v) for k, v in page.get("properties", {}).items()}
+    return {
+        "id": page["id"],
+        "url": page.get("url", ""),
+        "title": props.get("Завдання", ""),
+        "status": props.get("Статус", ""),
+        "executor": props.get("Виконавець", ""),
+        "project": props.get("Проєкт", ""),
+        "priority": props.get("Пріоритет", ""),
+        "result": props.get("Результат", ""),
+        "created": props.get("Створено", "") or page.get("created_time", ""),
+        "code": props.get("ID", ""),
+    }
+
+
+def list_tasks():
+    body = {"page_size": 50, "sorts": [{"timestamp": "created_time", "direction": "descending"}]}
+    if ns.DS:
+        try:
+            res = ns.call("POST", f"/v1/data_sources/{ns.DS}/query", body, "2025-09-03")
+            return [task_summary(p) for p in res.get("results", [])]
+        except ns.ApiError as e:
+            if e.code not in (400, 404):
+                raise
+    res = ns.call("POST", f"/v1/databases/{ns.DB}/query", body)
+    return [task_summary(p) for p in res.get("results", [])]
+
+
+def get_task(tid):
+    if not re.fullmatch(r"[0-9a-fA-F-]{32,36}", tid):
+        raise ValueError("недопустимий ID")
+    page = ns.call("GET", f"/v1/pages/{tid}")
+    t = task_summary(page)
+    t["body"] = ns.body_text(tid)
+    return t
+
+
+def para(text):
+    return {"object": "block", "type": "paragraph", "paragraph": {
+        "rich_text": [{"type": "text", "text": {"content": text[:1900]}}]}}
+
+
+def create_task(d):
+    title = str(d.get("title", "")).strip()[:200]
+    body = str(d.get("body", "")).strip()[:4000]
+    executor = d.get("executor", "Pocket AGI")
+    project = d.get("project") or None
+    priority = d.get("priority") or "Середній"
+    if not title:
+        raise ValueError("потрібна назва задачі")
+    if executor not in EXECUTORS or (project and project not in PROJECTS) or priority not in PRIORITIES:
+        raise ValueError("недопустиме значення поля")
+    episode = str(d.get("episode_id") or "").strip()
+    if episode and not EPISODE_ID.match(episode):
+        raise ValueError("недопустимий episode_id")
+    props = {
+        "Завдання": {"title": [{"type": "text", "text": {"content": title}}]},
+        "Статус": {"status": {"name": "Нове"}},
+        "Виконавець": {"select": {"name": executor}},
+        "Пріоритет": {"select": {"name": priority}},
+    }
+    if project:
+        props["Проєкт"] = {"select": {"name": project}}
+    chunks = [body[i:i + 1900] for i in range(0, len(body), 1900)]
+    page = ns.call("POST", "/v1/pages", {
+        "parent": {"database_id": ns.DB},
+        "properties": props,
+        "children": [para("Створено в додатку «Штаб».")]
+                    + ([para(f"Серія: {episode}")] if episode else [])
+                    + [para(c) for c in chunks],
+    })
+    ns.log(f"додаток «Штаб»: нова задача «{title[:60]}» для {executor}")
+    return task_summary(page)
+
+
+def status():
+    ctl = os.path.join(DD, "agictl.sh")
+    out = {}
+    for arg in ("status", "stats"):
+        try:
+            out[arg] = subprocess.run(["bash", ctl, arg], capture_output=True, text=True, timeout=60).stdout.strip()
+        except subprocess.TimeoutExpired:
+            out[arg] = f"(agi {arg}: немає відповіді)"
+    return out
+
+
+def list_files():
+    d = files_dir()
+    items = []
+    for n in sorted(os.listdir(d)):
+        p = os.path.join(d, n)
+        if os.path.isfile(p) and not n.startswith("."):
+            st = os.stat(p)
+            items.append({"name": n, "size": st.st_size, "mtime": int(st.st_mtime)})
+    items.sort(key=lambda x: -x["mtime"])
+    return {"dir": d, "files": items}
+
+
+class Hub(BaseHTTPRequestHandler):
+    server_version = "PocketAGIHub/2"
+    token = ""
+    auth_mode = ""
+    _body = None
+
+    def log_message(self, *a):
+        pass
+
+    def send_json(self, code, obj):
+        b = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("X-Hub-Protocol", str(PROTOCOL))
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def length(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            raise ValueError("недопустимий Content-Length")
+        if n < 0:
+            raise ValueError("недопустимий Content-Length")
+        return n
+
+    def body(self, limit, too_big):
+        if self._body is None:
+            n = self.length()
+            if n > limit:
+                raise ValueError(too_big)
+            self._body = self.rfile.read(n) if n else b""
+            if len(self._body) < n:
+                raise ValueError("передачу перервано")
+        if len(self._body) > limit:
+            raise ValueError(too_big)
+        return self._body
+
+    def authorized(self, method):
+        self.auth_mode = ""
+        sig = self.headers.get("X-Hub-Sig", "")
+        if sig:
+            try:
+                data = self.body(MAX_UPLOAD, "запит завеликий")
+            except ValueError as e:
+                self.send_json(400, {"error": str(e)})
+                return False
+            ok, why = verify_v2(self.token, method, self.path, self.headers.get("X-Hub-Ts", ""), sig, data)
+            if ok:
+                self.auth_mode = "v2"
+                return True
+            self.send_json(401, {"error": why})
+            return False
+        got = self.headers.get("X-Hub-Token", "")
+        if got and hmac.compare_digest(got.strip().upper(), self.token.upper()):
+            self.auth_mode = "v1"
+            return True
+        self.send_json(401, {"error": "невірний токен спарювання — agi hub-pair"})
+        return False
+
+    def route(self, method):
+        self._body = None
+        if not self.authorized(method):
+            return
+        u = urllib.parse.urlparse(self.path)
+        path = urllib.parse.unquote(u.path)
+        if path.startswith("/api/v2/"):
+            path = "/api/" + path[len("/api/v2/"):]
+        q = urllib.parse.parse_qs(u.query)
+        try:
+            if method == "GET" and path == "/api/ping":
+                return self.send_json(200, {"ok": True, "notion": os.path.exists(ns.TOKEN_FILE),
+                                            "version": HUB_VERSION, "protocol": PROTOCOL, "protocols": [1, 2],
+                                            "v2": True, "hmac": True, "secure": True,
+                                            "idempotency": True, "auth": self.auth_mode})
+            if method == "GET" and path == "/api/status":
+                return self.send_json(200, status())
+            if method == "GET" and path == "/api/tasks":
+                return self.send_json(200, {"tasks": list_tasks()})
+            if method == "GET" and path.startswith("/api/tasks/"):
+                return self.send_json(200, get_task(path[len("/api/tasks/"):]))
+            if method == "POST" and path == "/api/tasks":
+                d = json.loads(self.body(64 * 1024, "задача завелика") or b"{}")
+                if not isinstance(d, dict):
+                    raise ValueError("очікувався JSON-об'єкт")
+                key = (self.headers.get("Idempotency-Key") or d.get("idempotency_key")
+                       or d.get("request_id") or "").strip()
+                return self.send_json(200, create_task_once(d, key))
+            if method == "GET" and path == "/api/chat":
+                return self.send_json(200, {"messages": ns.chat_list(80)})
+            if method == "POST" and path == "/api/chat":
+                d = json.loads(self.body(32 * 1024, "повідомлення завелике") or b"{}")
+                if not isinstance(d, dict):
+                    raise ValueError("очікувався JSON-об'єкт")
+                m = ns.chat_post("Власник", d.get("to", "Усім"), str(d.get("text", "")))
+                if m["to"] in ("Pocket AGI", "Усім"):   # Pocket AGI відповість одразу, у фоні
+                    subprocess.Popen([sys.executable, os.path.join(DD, "notion_sync.py"), "chat"], cwd=AGI,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                return self.send_json(200, m)
+            if method == "GET" and path == "/api/files":
+                return self.send_json(200, list_files())
+            if method == "GET" and path.startswith("/api/files/"):
+                p = safe_path(path[len("/api/files/"):])
+                if not os.path.isfile(p):
+                    return self.send_json(404, {"error": "файл не знайдено"})
+                size = os.path.getsize(p)
+                self.send_response(200)
+                self.send_header("X-Hub-Protocol", str(PROTOCOL))
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(size))
+                self.end_headers()
+                with open(p, "rb") as f:
+                    while chunk := f.read(65536):
+                        self.wfile.write(chunk)
+                return
+            if method == "POST" and path == "/api/files":
+                name = (q.get("name") or [""])[0]
+                p = safe_path(name)
+                n = self.length()
+                if n > MAX_UPLOAD:
+                    raise ValueError("файл більший за 25 МБ")
+                if os.path.exists(p):
+                    base, ext = os.path.splitext(p)
+                    i = 1
+                    while os.path.exists(f"{base} ({i}){ext}"):
+                        i += 1
+                    p = f"{base} ({i}){ext}"
+                tmp = p + ".part"
+                with open(tmp, "wb") as f:
+                    left = n
+                    if self._body is not None:      # v2: тіло вже прочитане для підпису
+                        f.write(self._body[:n])
+                        left = n - min(n, len(self._body))
+                    while left > 0:
+                        chunk = self.rfile.read(min(65536, left))
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        left -= len(chunk)
+                if left:
+                    os.remove(tmp)
+                    raise ValueError("передачу файлу перервано")
+                os.replace(tmp, p)
+                ns.log(f"додаток «Штаб»: отримано файл {os.path.basename(p)}")
+                return self.send_json(200, {"name": os.path.basename(p), "size": n})
+            self.send_json(404, {"error": "невідомий запит"})
+        except ValueError as e:   # включно з JSONDecodeError
+            self.send_json(400, {"error": str(e) if not isinstance(e, json.JSONDecodeError)
+                                 else "недопустимий JSON"})
+        except ns.ApiError as e:
+            hint = ns.HINTS.get(e.code, "")
+            self.send_json(502, {"error": f"Notion: {e}" + (f" — {hint}" if hint else "")})
+        except SystemExit as e:  # немає ключа Notion тощо
+            self.send_json(503, {"error": str(e)})
+        except OSError as e:
+            self.send_json(502, {"error": f"немає зв'язку або помилка файлу ({e.__class__.__name__})"})
+
+    def do_GET(self):
+        self.route("GET")
+
+    def do_POST(self):
+        self.route("POST")
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "token":
+        print(hub_token())
+        return
+    Hub.token = hub_token()
+    srv = ThreadingHTTPServer(("127.0.0.1", PORT), Hub)
+    ns.log(f"хаб для додатка «Штаб» слухає 127.0.0.1:{PORT}")
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
