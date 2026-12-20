@@ -1,0 +1,188 @@
+"""Тести хаба «Штабу» v2: python3 -m unittest discover -s tests (з папки hub/)."""
+import base64, hashlib, hmac, http.client, json, os, sys, threading, time, unittest
+from http.server import ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)                       # заглушка notion_sync
+sys.path.insert(1, os.path.dirname(HERE))      # agi_hub.py
+import notion_sync as ns  # noqa: E402
+import agi_hub  # noqa: E402
+
+TOKEN = "AB12CD34-EF56A7B8"
+
+
+def sign(method, path, body=b"", ts=None, key=TOKEN, fmt="hex", sep="|"):
+    ts = str(int(time.time())) if ts is None else ts
+    msg = sep.join((method, path, ts, hashlib.sha256(body).hexdigest())).encode()
+    mac = hmac.new(key.encode(), msg, hashlib.sha256).digest()
+    return ts, mac.hex() if fmt == "hex" else base64.b64encode(mac).decode()
+
+
+class HubV2Test(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        agi_hub.Hub.token = TOKEN
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), agi_hub.Hub)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.port = cls.srv.server_address[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+
+    def setUp(self):
+        ns.CREATED.clear()
+        try:
+            os.remove(agi_hub.IDEM_PATH)
+        except OSError:
+            pass
+
+    def req(self, method, path, body=b"", headers=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request(method, path, body=body or None, headers=headers or {})
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        try:
+            return r.status, json.loads(data), r
+        except ValueError:
+            return r.status, data, r
+
+    def v2(self, method, path, body=b"", extra=None, **kw):
+        ts, sig = sign(method, path, body, **kw)
+        h = {"X-Hub-Ts": ts, "X-Hub-Sig": sig, **(extra or {})}
+        if body:
+            h["Content-Type"] = "application/json"
+        return self.req(method, path, body, h)
+
+    # --- режими авторизації ---
+    def test_v1_token_still_works(self):
+        st, d, r = self.req("GET", "/api/ping", headers={"X-Hub-Token": TOKEN.lower()})
+        self.assertEqual(200, st)
+        self.assertEqual("v1", d["auth"])
+        self.assertEqual("2", r.getheader("X-Hub-Protocol"))
+
+    def test_ping_announces_protocol_2(self):
+        st, d, _ = self.v2("GET", "/api/ping")
+        self.assertEqual(200, st)
+        self.assertEqual((2, "v2", True), (d["protocol"], d["auth"], d["v2"]))
+
+    def test_v2_base64_signature_and_v2_prefix(self):
+        st, d, _ = self.v2("GET", "/api/v2/ping", fmt="b64")
+        self.assertEqual(200, st)
+
+    def test_v2_milliseconds_timestamp(self):
+        st, _, _ = self.v2("GET", "/api/ping", ts=str(int(time.time() * 1000)))
+        self.assertEqual(200, st)
+
+    def test_wrong_key_rejected(self):
+        st, d, _ = self.v2("GET", "/api/ping", key="WRONG-CODE")
+        self.assertEqual(401, st)
+        self.assertIn("невірний підпис", d["error"])
+
+    def test_old_request_rejected(self):
+        st, d, _ = self.v2("GET", "/api/ping", ts=str(int(time.time()) - 120))
+        self.assertEqual(401, st)
+        self.assertIn("застарів", d["error"])
+
+    def test_tampered_body_rejected(self):
+        body = json.dumps({"title": "A", "executor": "GPT"}).encode()
+        ts, sig = sign("POST", "/api/tasks", body)
+        st, _, _ = self.req("POST", "/api/tasks", json.dumps({"title": "B", "executor": "GPT"}).encode(),
+                            {"X-Hub-Ts": ts, "X-Hub-Sig": sig})
+        self.assertEqual(401, st)
+        self.assertEqual([], ns.CREATED)
+
+    def test_no_auth_rejected(self):
+        self.assertEqual(401, self.req("GET", "/api/ping")[0])
+
+    def test_v2_never_needs_token_on_the_wire(self):
+        ts, sig = sign("GET", "/api/ping")
+        self.assertNotIn(TOKEN, sig)
+        self.assertNotIn(TOKEN.lower(), sig.lower())
+
+    # --- ідемпотентність (P0-3 / A4) ---
+    def test_same_idempotency_key_creates_one_task(self):
+        body = json.dumps({"title": "Сценарій · Rain", "body": "x", "executor": "GPT",
+                           "project": "Відео", "episode_id": "ep-1"}).encode()
+        h = {"Idempotency-Key": "3f1c2a9e-0000-4000-8000-000000000001"}
+        st1, d1, _ = self.v2("POST", "/api/tasks", body, h)
+        st2, d2, _ = self.v2("POST", "/api/tasks", body, h)
+        self.assertEqual((200, 200), (st1, st2))
+        self.assertEqual(1, len(ns.CREATED))
+        self.assertEqual(d1["id"], d2["id"])
+        self.assertTrue(d2.get("replayed"))
+        texts = [c["paragraph"]["rich_text"][0]["text"]["content"] for c in ns.CREATED[0]["children"]]
+        self.assertIn("Серія: ep-1", texts)
+
+    def test_parallel_same_key_creates_one_task(self):
+        body = json.dumps({"title": "T", "executor": "GPT"}).encode()
+        h = {"Idempotency-Key": "parallel-key-0001"}
+        res = []
+        ths = [threading.Thread(target=lambda: res.append(self.v2("POST", "/api/tasks", body, h)[0]))
+               for _ in range(5)]
+        [t.start() for t in ths]
+        [t.join() for t in ths]
+        self.assertEqual([200] * 5, res)
+        self.assertEqual(1, len(ns.CREATED))
+
+    def test_different_keys_create_two_tasks(self):
+        body = json.dumps({"title": "T", "executor": "GPT"}).encode()
+        self.v2("POST", "/api/tasks", body, {"Idempotency-Key": "key-aaaa-0001"})
+        self.v2("POST", "/api/tasks", body, {"Idempotency-Key": "key-bbbb-0002"})
+        self.assertEqual(2, len(ns.CREATED))
+
+    def test_key_in_body_also_works_v1(self):
+        body = json.dumps({"title": "T", "executor": "GPT", "request_id": "body-key-0001"}).encode()
+        for _ in range(2):
+            self.req("POST", "/api/tasks", body, {"X-Hub-Token": TOKEN})
+        self.assertEqual(1, len(ns.CREATED))
+
+    def test_bad_episode_id_rejected(self):
+        body = json.dumps({"title": "T", "executor": "GPT", "episode_id": "../etc"}).encode()
+        st, d, _ = self.v2("POST", "/api/tasks", body)
+        self.assertEqual(400, st)
+
+    def test_bad_json_is_human_message(self):
+        st, d, _ = self.v2("POST", "/api/tasks", b"{oops")
+        self.assertEqual((400, "недопустимий JSON"), (st, d["error"]))
+
+    # --- список задач (Notion: «Invalid request URL») ---
+    def test_tasks_use_data_source(self):
+        ns.CALLS.clear()
+        st, d, _ = self.v2("GET", "/api/tasks")
+        self.assertEqual(200, st, d)
+        self.assertIn("/data_sources/", ns.CALLS[0][0])
+
+    def test_tasks_fallback_uses_old_api_version(self):
+        ns.CALLS.clear(); ns.FAIL_DS = True
+        try:
+            st, d, _ = self.v2("GET", "/api/tasks")
+        finally:
+            ns.FAIL_DS = False
+        self.assertEqual(200, st, d)
+        self.assertEqual(("/v1/databases/42d8c17e165f81aabbd4fa45d9fa78e1/query", "2022-06-28"), ns.CALLS[-1])
+
+    def test_create_task_uses_old_api_version(self):
+        ns.CALLS.clear()
+        self.v2("POST", "/api/tasks", json.dumps({"title": "T", "executor": "GPT"}).encode())
+        self.assertEqual(("/v1/pages", "2022-06-28"), ns.CALLS[-1])
+
+    def test_chat_works_without_daemon_env(self):
+        ns.CALLS.clear()
+        st, d, _ = self.v2("GET", "/api/chat")
+        self.assertEqual(200, st, d)
+        self.assertIn("4318c17e-165f-81a7-9369-000b75450d30", ns.CALLS[-1][0])
+
+    # --- файли через v2 ---
+    def test_file_upload_v2(self):
+        os.environ["HUB_FILES_BASE"] = ns.DD
+        data = b"hello" * 1000
+        st, d, _ = self.v2("POST", "/api/files?name=t.bin", data)
+        self.assertEqual(200, st, d)
+        with open(os.path.join(ns.DD, "AI", d["name"]), "rb") as f:
+            self.assertEqual(data, f.read())
+
+
+if __name__ == "__main__":
+    unittest.main()
