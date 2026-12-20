@@ -1,6 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # Pocket AGI MCP: server + tunnel, both restart themselves if they crash.
-# Тунель: якщо є ~/.pocket_mcp_domain (постійна адреса ngrok) — ngrok, інакше тимчасовий cloudflared.
+# Тунель: якщо є ~/.pocket_mcp_domain (постійна адреса ngrok) — ngrok через SSH, інакше тимчасовий cloudflared.
 termux-wake-lock
 cd ~
 mkdir -p ~/mcp_logs
@@ -12,11 +12,13 @@ mkdir -p ~/mcp_logs
 
 if [ -s ~/.pocket_mcp_domain ]; then
   DOMAIN=$(tr -d ' \n' < ~/.pocket_mcp_domain); DOMAIN=${DOMAIN#https://}; DOMAIN=${DOMAIN%/}
-  # Go-програмам у Termux потрібен /etc/resolv.conf — даємо його через proot
+  # Програма ngrok не запускається на Android 16 (e_type 2), тому тунель ngrok через SSH (ключ ~/.ssh/ngrok_rsa,
+  # його публічна частина додається на https://dashboard.ngrok.com/ssh-keys). Нічого, крім openssh, не потрібно.
   ( while true; do
-      proot -b "$PREFIX/etc/resolv.conf:/etc/resolv.conf" ~/bin/ngrok http 8765 --url "https://$DOMAIN" \
-        --log stdout --log-format logfmt >> ~/mcp_logs/tunnel.log 2>&1
-      echo "$(date) ngrok stopped, restart in 10s" >> ~/mcp_logs/tunnel.log; sleep 10
+      ssh -T -i ~/.ssh/ngrok_rsa -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new \
+        -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes \
+        -R "$DOMAIN:443:localhost:8765" v2@connect.ngrok-agent.com http >> ~/mcp_logs/tunnel.log 2>&1
+      echo "$(date) ngrok ssh stopped, restart in 10s" >> ~/mcp_logs/tunnel.log; sleep 10
     done ) &
   sleep 8
   echo "Постійна адреса конектора: https://$DOMAIN/mcp"
