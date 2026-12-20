@@ -24,6 +24,7 @@ Env: POCKET_PORT (8765), POCKET_ADMIN_PORT (8766)
 """
 from datetime import datetime
 import json
+import fcntl
 import urllib.parse
 import html
 import hmac
@@ -43,7 +44,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "6.4.1"
+VERSION = "6.5.0"
 HOME = Path("~").expanduser()
 CONF = HOME / ".pocket_mcp_agents.json"
 ADMIN_FILE = HOME / ".pocket_mcp_admin"
@@ -78,7 +79,7 @@ PRIORITIES = ["Високий", "Середній", "Низький"]
 AI_STATUSES = ["В роботі", "Потрібен власник", "Готово"]
 
 DENY_DIRS = {".ssh", ".gnupg", ".config", ".termux", ".git", ".secrets", "__pycache__", "node_modules", "Android"}
-DENY_NAMES = {".pocket_mcp_token", ".pocket_mcp_agents.json", ".pocket_mcp_admin", ".pocket_mcp_oauth.json", "pocket_mcp_log.md", ".env",
+DENY_NAMES = {".pocket_mcp_token", ".pocket_mcp_agents.json", ".pocket_mcp_admin", ".pocket_mcp_oauth.json", ".pocket_mcp_oauth.lock", "pocket_mcp_log.md", ".env",
               ".netrc", ".bash_history", ".python_history", "id_rsa", "id_ed25519"}
 DENY_SUFFIX = (".key", ".pem", ".p12", ".keystore", ".jks")
 DENY_WORDS = (".pocket_mcp_limits", ".pocket_mcp_owner", "token", "secret", "password", "credential")
@@ -129,13 +130,21 @@ _cache = {"mtime": None, "conf": None, "routes": {}}
 
 
 def current():
+    reloaded = None
     with _conf_lock:
         m = CONF.stat().st_mtime_ns if CONF.exists() else None
         if m is None or m != _cache["mtime"]:
             conf = load_conf()
             _cache.update(mtime=CONF.stat().st_mtime_ns, conf=conf,
                           routes={f"/{a['token']}/mcp": Agent(n, a) for n, a in conf["agents"].items() if a["enabled"]})
-        return _cache["conf"], _cache["routes"]
+            reloaded = conf
+        out = _cache["conf"], _cache["routes"]
+    if reloaded is not None:  # поза блокуванням налаштувань: вимкнений / видалений ШІ втрачає сесії OAuth
+        try:
+            oauth_revoke_inactive(reloaded)
+        except Exception:
+            pass
+    return out
 
 
 def admin_token():
@@ -1145,148 +1154,235 @@ def _mask(path):
     return re.sub(r"/([A-Za-z0-9_-]{4})[A-Za-z0-9_-]{8,}/", r"/\1…/", path)
 
 
-# ---------------- OAuth 2.1 для конектора claude.ai (v6.4.0) ----------------
-# claude.ai не підключає конектор «без входу» до моста з токеном в адресі: він запускає вхід і обриває його.
-# Тому /mcp (без токена) захищено OAuth: метадані RFC 9728 / RFC 8414, реєстрація клієнта RFC 7591,
-# PKCE S256. Доступ підтверджує власник кодом із «python ~/pocket_mcp.py pair» на сторінці моста.
-# Старі адреси /<token>/mcp працюють як раніше.
+# ---------------- OAuth 2.1 для конектора claude.ai (v6.5.0) ----------------
+# /mcp (без токена) захищено OAuth: RFC 9728 / RFC 8414 / RFC 7591, PKCE S256, прив'язка до ресурсу (RFC 8707).
+# v6.5.0 (рев'ю Атласа): лише callback Claude; згода — окремим одноразовим кодом для конкретного запиту
+# (python ~/pocket_mcp.py consent), не кодом адмінки; токени прив'язані до незмінного id ШІ й сесії згоди;
+# вимкнення ШІ відкликає сесії; refresh вимагає client_id, повтор старого refresh відкликає всю сесію;
+# access живе 1 год; ресурс звіряється з канонічною адресою; ліміт спроб — на запит.
 OAUTH_FILE = HOME / ".pocket_mcp_oauth.json"
+OAUTH_LOCKFILE = HOME / ".pocket_mcp_oauth.lock"
 OAUTH_AGENT = os.environ.get("POCKET_OAUTH_AGENT", "claude")
-ACCESS_TTL, REFRESH_TTL, CODE_TTL = 7 * 86400, 90 * 86400, 600
+CLAUDE_CALLBACKS = ("https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback")
+ACCESS_TTL, REFRESH_TTL, CODE_TTL, REQUEST_TTL = 3600, 30 * 86400, 600, 600
+REQUEST_TRIES, GLOBAL_TRIES = 5, 30          # спроби коду: на один запит / на всі за годину
 _oauth_lock = threading.RLock()
-_fails = []
 
 
-def _oauth_load():
-    try:
-        d = json.loads(OAUTH_FILE.read_text())
-    except (OSError, ValueError):
-        d = {}
-    for k in ("clients", "codes", "tokens"):
-        d.setdefault(k, {})
-    now = time.time()
-    d["codes"] = {k: v for k, v in d["codes"].items() if v.get("exp", 0) > now}
-    d["tokens"] = {k: v for k, v in d["tokens"].items() if v.get("exp", 0) > now}
-    return d
+class _OAuthTx:
+    """Транзакція над файлом OAuth: потоки моста + окремий процес «consent»."""
+    def __enter__(self):
+        _oauth_lock.acquire()
+        self.f = open(OAUTH_LOCKFILE, "a")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        try:
+            d = json.loads(OAUTH_FILE.read_text())
+        except (OSError, ValueError):
+            d = {}
+        for k in ("clients", "requests", "codes", "tokens", "sessions"):
+            d.setdefault(k, {})
+        d.setdefault("fails", [])
+        now = time.time()
+        d["requests"] = {k: v for k, v in d["requests"].items() if v.get("exp", 0) > now}
+        d["codes"] = {k: v for k, v in d["codes"].items() if v.get("exp", 0) > now}
+        d["tokens"] = {k: v for k, v in d["tokens"].items() if v.get("exp", 0) > now and v.get("sid") in d["sessions"]}
+        d["fails"] = [t for t in d["fails"] if now - t < 3600]
+        self.d = d
+        return d
 
-
-def _oauth_save(d):
-    tmp = OAUTH_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(d))
-    os.chmod(tmp, 0o600)
-    tmp.replace(OAUTH_FILE)
+    def __exit__(self, *exc):
+        try:
+            if exc[0] is None or exc[0] in (ValueError, PermissionError):
+                tmp = OAUTH_FILE.with_suffix(".tmp")
+                tmp.write_text(json.dumps(self.d))
+                os.chmod(tmp, 0o600)
+                tmp.replace(OAUTH_FILE)
+        finally:
+            fcntl.flock(self.f, fcntl.LOCK_UN)
+            self.f.close()
+            _oauth_lock.release()
+        return False
 
 
 def _h(tok):
     return hashlib.sha256(tok.encode()).hexdigest()
 
 
-def oauth_agent(bearer):
-    """Agent за Bearer-токеном (або None)."""
+def canonical_resource():
+    """Одна канонічна адреса MCP: з налаштувань (public_url / постійний домен), а не з Host запиту."""
+    pub = public_url(current()[0])
+    return (pub + "/mcp") if pub else ""
+
+
+def _revoke(d, pred):
+    dead = {sid for sid, s in d["sessions"].items() if pred(s)}
+    for sid in dead:
+        d["sessions"].pop(sid, None)
+    d["tokens"] = {k: v for k, v in d["tokens"].items() if v.get("sid") not in dead}
+    return len(dead)
+
+
+def oauth_revoke_inactive(conf):
+    """Вимкнений, видалений або перестворений ШІ втрачає всі сесії OAuth (повторне ввімкнення їх не оживить)."""
+    live = {a.get("id") for a in conf["agents"].values() if a.get("enabled", True)}
+    if not OAUTH_FILE.exists():
+        return 0
+    with _OAuthTx() as d:
+        return _revoke(d, lambda s: s.get("aid") not in live)
+
+
+def oauth_agent(bearer, resource):
+    """Agent за Bearer-токеном, якщо токен виданий саме для цього ресурсу (або None)."""
     if not bearer:
         return None
-    with _oauth_lock:
-        t = _oauth_load()["tokens"].get(_h(bearer))
-    if not t or t.get("kind") != "access":
+    with _OAuthTx() as d:
+        t = d["tokens"].get(_h(bearer))
+    if not t or t.get("kind") != "access" or (resource and t.get("aud") != resource):
         return None
     for a in current()[1].values():
-        if a.name == t["agent"] and not a.expired():
+        if a.id == t.get("aid") and not a.expired():
             return a
     return None
 
 
-def _redirect_ok(uri):
-    u = urllib.parse.urlsplit(uri or "")
-    return (u.scheme == "https" and bool(u.netloc)) or (u.scheme == "http" and u.hostname in ("127.0.0.1", "localhost"))
-
-
 def oauth_register(body):
     uris = body.get("redirect_uris") if isinstance(body, dict) else None
-    if not isinstance(uris, list) or not uris or not all(isinstance(u, str) and _redirect_ok(u) for u in uris):
-        raise ValueError("invalid_redirect_uri")
+    if not isinstance(uris, list) or not uris or not all(u in CLAUDE_CALLBACKS for u in uris):
+        raise ValueError("дозволено лише callback Claude: " + ", ".join(CLAUDE_CALLBACKS))
     cid = "c_" + secrets.token_urlsafe(16)
-    with _oauth_lock:
-        d = _oauth_load()
+    with _OAuthTx() as d:
         if len(d["clients"]) > 200:  # не даємо засмітити файл
-            oldest = sorted(d["clients"], key=lambda k: d["clients"][k].get("created", 0))[:50]
-            for k in oldest:
+            for k in sorted(d["clients"], key=lambda k: d["clients"][k].get("created", 0))[:50]:
                 d["clients"].pop(k, None)
-        d["clients"][cid] = {"redirect_uris": uris, "created": time.time(),
-                             "name": str(body.get("client_name", ""))[:80]}
-        _oauth_save(d)
+        d["clients"][cid] = {"redirect_uris": uris, "created": time.time()}
     return {"client_id": cid, "redirect_uris": uris, "token_endpoint_auth_method": "none",
             "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
             "client_id_issued_at": int(time.time())}
 
 
-def oauth_check_request(q):
-    """Перевіряє параметри /authorize. Повертає (client, помилка)."""
-    with _oauth_lock:
-        c = _oauth_load()["clients"].get(q.get("client_id", ""))
+def oauth_check_request(q, resource):
+    """Перевіряє параметри /authorize. Повертає помилку або ''."""
+    with _OAuthTx() as d:
+        c = d["clients"].get(q.get("client_id", ""))
     if not c:
-        return None, "Невідомий клієнт. Додайте конектор у Claude ще раз."
-    if q.get("redirect_uri") not in c["redirect_uris"]:
-        return None, "Невідома адреса повернення."
+        return "Невідомий клієнт. Додайте конектор у Claude ще раз."
+    if q.get("redirect_uri") not in c["redirect_uris"] or q.get("redirect_uri") not in CLAUDE_CALLBACKS:
+        return "Невідома адреса повернення."
     if q.get("response_type") != "code" or q.get("code_challenge_method", "S256") != "S256" or not q.get("code_challenge"):
-        return None, "Потрібен PKCE S256."
-    return c, ""
+        return "Потрібен PKCE S256."
+    if q.get("resource") and q["resource"].rstrip("/") != resource:
+        return "Запит на чужий ресурс."
+    return ""
 
 
-def oauth_approve(q, code_typed):
+def oauth_new_request(q, resource):
+    """Запит згоди, який власник підтверджує окремим одноразовим кодом (python ~/pocket_mcp.py consent)."""
+    rid = secrets.token_urlsafe(24)
+    with _OAuthTx() as d:
+        if len(d["requests"]) > 20:
+            for k in sorted(d["requests"], key=lambda k: d["requests"][k]["exp"])[:10]:
+                d["requests"].pop(k, None)
+        d["requests"][rid] = {"cid": q["client_id"], "redirect": q["redirect_uri"], "challenge": q["code_challenge"],
+                              "state": q.get("state", ""), "resource": resource, "exp": time.time() + REQUEST_TTL,
+                              "tries": 0, "code": "", "label": rid[-4:].upper()}
+    return rid, rid[-4:].upper()
+
+
+def oauth_consent_code():
+    """Для власника в Termux: одноразовий код до найсвіжішого запиту згоди."""
+    with _OAuthTx() as d:
+        if not d["requests"]:
+            return None
+        rid = max(d["requests"], key=lambda k: d["requests"][k]["exp"])
+        code = "-".join(secrets.token_hex(2).upper() for _ in range(3))
+        d["requests"][rid]["code"] = _h(code)
+        d["requests"][rid]["tries"] = 0
+        return d["requests"][rid]["label"], code, int(d["requests"][rid]["exp"] - time.time())
+
+
+def oauth_approve(rid, code_typed):
     now = time.time()
-    with _oauth_lock:
-        _fails[:] = [t for t in _fails if now - t < 600]
-        if len(_fails) >= 5:
-            raise PermissionError("Забагато невдалих спроб. Зачекайте 10 хвилин.")
-        if not hmac.compare_digest(code_typed.strip().upper().encode(), admin_token().upper().encode()):
-            _fails.append(now)
-            raise PermissionError("Невірний код. Подивіться його в Termux: python ~/pocket_mcp.py pair")
-        conf = current()[0]
+    conf = current()[0]  # до транзакції: не тримаємо два блокування одночасно
+    with _OAuthTx() as d:
+        r = d["requests"].get(rid)
+        if not r:
+            raise PermissionError("Запит застарів. Натисніть «Підключити» в Claude ще раз.")
+        if len(d["fails"]) >= GLOBAL_TRIES:
+            raise PermissionError("Забагато невдалих спроб за годину. Спробуйте пізніше.")
+        ok = bool(r["code"]) and hmac.compare_digest(_h(code_typed.strip().upper()), r["code"])
+        if not ok:
+            d["fails"].append(now)
+            r["tries"] += 1
+            if r["tries"] >= REQUEST_TRIES:
+                d["requests"].pop(rid, None)
+                raise PermissionError("Запит заблоковано після 5 невдалих спроб. Натисніть «Підключити» в Claude ще раз.")
+            raise PermissionError("Невірний код. Отримайте його в Termux: python ~/pocket_mcp.py consent")
+        d["requests"].pop(rid, None)
         a = conf["agents"].get(OAUTH_AGENT)
         if not a or not a.get("enabled", True):
             raise PermissionError(f"У мосту немає увімкненого ШІ «{OAUTH_AGENT}».")
         code = secrets.token_urlsafe(32)
-        d = _oauth_load()
-        d["codes"][_h(code)] = {"cid": q["client_id"], "redirect": q["redirect_uri"], "challenge": q["code_challenge"],
-                                "agent": OAUTH_AGENT, "resource": q.get("resource", ""), "exp": now + CODE_TTL}
-        _oauth_save(d)
+        d["codes"][_h(code)] = {"cid": r["cid"], "redirect": r["redirect"], "challenge": r["challenge"],
+                                "aid": a["id"], "agent": OAUTH_AGENT, "resource": r["resource"], "exp": now + CODE_TTL}
+        state = r["state"]
+        redirect = r["redirect"]
     log(OAUTH_AGENT, "oauth_approve", {}, True)
-    sep = "&" if "?" in q["redirect_uri"] else "?"
-    return q["redirect_uri"] + sep + urllib.parse.urlencode({"code": code, **({"state": q["state"]} if q.get("state") else {})})
+    sep = "&" if "?" in redirect else "?"
+    return redirect + sep + urllib.parse.urlencode({"code": code, **({"state": state} if state else {})})
 
 
-def _issue(d, agent, cid):
+def _issue(d, sid, s):
     access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
     now = time.time()
-    d["tokens"][_h(access)] = {"agent": agent, "cid": cid, "kind": "access", "exp": now + ACCESS_TTL}
-    d["tokens"][_h(refresh)] = {"agent": agent, "cid": cid, "kind": "refresh", "exp": now + REFRESH_TTL}
+    base = {"sid": sid, "aid": s["aid"], "cid": s["cid"], "aud": s["aud"]}
+    d["tokens"][_h(access)] = {**base, "kind": "access", "exp": now + ACCESS_TTL}
+    d["tokens"][_h(refresh)] = {**base, "kind": "refresh", "exp": now + REFRESH_TTL}
     return {"access_token": access, "token_type": "Bearer", "expires_in": ACCESS_TTL, "refresh_token": refresh}
 
 
-def oauth_token(form):
-    g = form.get("grant_type")
-    with _oauth_lock:
-        d = _oauth_load()
+def _agent_live(conf, aid):
+    return any(a.get("id") == aid and a.get("enabled", True) for a in conf["agents"].values())
+
+
+def oauth_token(form, resource):
+    g, cid = form.get("grant_type"), form.get("client_id", "")
+    if form.get("resource") and form["resource"].rstrip("/") != resource:
+        raise ValueError("invalid_target")
+    conf = current()[0]  # до транзакції
+    with _OAuthTx() as d:
         if g == "authorization_code":
-            c = d["codes"].pop(_h(form.get("code", "")), None)
-            _oauth_save(d)  # код одноразовий навіть при помилці
-            if not c or c["cid"] != form.get("client_id") or c["redirect"] != form.get("redirect_uri"):
+            c = d["codes"].pop(_h(form.get("code", "")), None)  # одноразовий навіть при помилці
+            if not c or c["cid"] != cid or c["redirect"] != form.get("redirect_uri") or c["resource"] != resource:
                 raise ValueError("invalid_grant")
             verifier = form.get("code_verifier", "")
             calc = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
-            if not verifier or not hmac.compare_digest(calc, c["challenge"]):
+            if not verifier or not hmac.compare_digest(calc, c["challenge"]) or not _agent_live(conf, c["aid"]):
                 raise ValueError("invalid_grant")
-            out = _issue(d, c["agent"], c["cid"])
-        elif g == "refresh_token":
-            t = d["tokens"].pop(_h(form.get("refresh_token", "")), None)
-            if not t or t.get("kind") != "refresh" or (form.get("client_id") and form["client_id"] != t["cid"]):
-                _oauth_save(d)
+            sid = secrets.token_urlsafe(12)
+            d["sessions"][sid] = {"aid": c["aid"], "cid": cid, "aud": resource, "created": time.time()}
+            return _issue(d, sid, d["sessions"][sid])
+        if g == "refresh_token":
+            h = _h(form.get("refresh_token", ""))
+            t = d["tokens"].get(h)
+            if not t or t.get("kind") != "refresh" or not cid or t["cid"] != cid or t["aud"] != resource:
                 raise ValueError("invalid_grant")
-            out = _issue(d, t["agent"], t["cid"])
-        else:
-            raise ValueError("unsupported_grant_type")
-        _oauth_save(d)
-    return out
+            if t.get("used"):  # повтор старого refresh — ознака крадіжки: відкликаємо всю сесію (RFC 9700 §4.14.2)
+                _revoke(d, lambda s, sid=t["sid"]: s is d["sessions"].get(sid))
+                raise ValueError("invalid_grant")
+            s = d["sessions"].get(t["sid"])
+            if not s or not _agent_live(conf, s["aid"]):
+                _revoke(d, lambda x, sid=t["sid"]: x is d["sessions"].get(sid))
+                raise ValueError("invalid_grant")
+            t["used"] = True
+            return _issue(d, t["sid"], s)
+        raise ValueError("unsupported_grant_type")
+
+
+def oauth_revoke_all():
+    if not OAUTH_FILE.exists():
+        return 0
+    with _OAuthTx() as d:
+        return _revoke(d, lambda s: True)
 
 
 def _page(title, body):
@@ -1302,15 +1398,17 @@ class MCP(Base):
         path = self.path.split("?")[0].rstrip("/") or "/"
         if path == "/mcp":
             auth = self.headers.get("Authorization", "")
-            return oauth_agent(auth[7:].strip() if auth[:7].lower() == "bearer " else "")
+            return oauth_agent(auth[7:].strip() if auth[:7].lower() == "bearer " else "", self._resource())
         agent = current()[1].get(path)
         return agent if agent and not agent.expired() else None
 
-    def _base(self):
-        host = self.headers.get("Host", "")
-        if host and not host.startswith(("127.0.0.1", "localhost", "[::1]")):
-            return "https://" + host
-        return public_url(current()[0]) or f"http://{host or '127.0.0.1'}"
+    def _resource(self):
+        """Канонічна адреса MCP. Без налаштованої адреси (лише локально) — з Host 127.0.0.1."""
+        res = canonical_resource()
+        if res:
+            return res
+        host = self.headers.get("Host", "127.0.0.1")
+        return f"http://{host}/mcp" if host.startswith(("127.0.0.1", "localhost")) else ""
 
     def _raw(self, code, data=b"", ctype="text/html; charset=utf-8", extra=None):
         self.send_response(code)
@@ -1322,15 +1420,20 @@ class MCP(Base):
         self._req_log(code)
 
     def _unauthorized(self):
-        meta = self._base() + "/.well-known/oauth-protected-resource/mcp"
-        self.extra_headers = {"WWW-Authenticate": f'Bearer resource_metadata="{meta}"'}
+        res = self._resource()
+        if res:
+            self.extra_headers = {"WWW-Authenticate":
+                                  f'Bearer resource_metadata="{res[:-4]}/.well-known/oauth-protected-resource/mcp"'}
         self.rpc_note = "oauth=потрібен вхід"
         return self._send(401, {"error": "unauthorized"})
 
     def _oauth_get(self, path, q):
-        base = self._base()
+        res = self._resource()
+        if not res:
+            return False
+        base = res[:-4]
         if path in ("/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"):
-            return self._send(200, {"resource": base + "/mcp", "authorization_servers": [base],
+            return self._send(200, {"resource": res, "authorization_servers": [base],
                                     "bearer_methods_supported": ["header"], "resource_name": "Pocket AGI"}) or True
         if path in ("/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"):
             return self._send(200, {"issuer": base, "authorization_endpoint": base + "/authorize",
@@ -1340,16 +1443,19 @@ class MCP(Base):
                                     "code_challenge_methods_supported": ["S256"],
                                     "token_endpoint_auth_methods_supported": ["none"]}) or True
         if path == "/authorize":
-            client, err = oauth_check_request(q)
+            err = oauth_check_request(q, res)
             if err:
                 return self._raw(400, _page("Помилка", f"<p>{html.escape(err)}</p>").encode()) or True
-            hidden = "".join(f'<input type="hidden" name="{html.escape(k)}" value="{html.escape(v)}">' for k, v in q.items())
-            body = (f"<p><b>{html.escape(client.get('name') or 'Claude')}</b> просить доступ до телефона "
-                    f"як ШІ «{html.escape(OAUTH_AGENT)}» (ті самі папки й права, що в «Доступах» Штабу).</p>"
-                    "<p>Введіть код із Termux: <code>python ~/pocket_mcp.py pair</code></p>"
-                    f'<form method="post" action="/authorize">{hidden}'
-                    '<input name="pair_code" autocomplete="off" required style="font-size:20px;width:100%;padding:10px;margin:8px 0">'
-                    '<button style="font-size:18px;padding:12px 20px;background:#E8C46A;border:0;border-radius:10px">Дозволити</button></form>')
+            rid, label = oauth_new_request(q, res)
+            host = urllib.parse.urlsplit(q["redirect_uri"]).hostname
+            body = (f"<p><b>{html.escape(host)}</b> (Claude) просить доступ до телефона як ШІ «{html.escape(OAUTH_AGENT)}» "
+                    "— ті самі папки й права, що в «Доступах» Штабу.</p>"
+                    f"<p>Запит <b>№{html.escape(label)}</b>. Отримайте одноразовий код у Termux:<br>"
+                    "<code>python ~/pocket_mcp.py consent</code></p>"
+                    f'<form method="post" action="/authorize"><input type="hidden" name="rid" value="{html.escape(rid)}">'
+                    '<input name="consent_code" autocomplete="off" required style="font-size:20px;width:100%;padding:10px;margin:8px 0">'
+                    '<button style="font-size:18px;padding:12px 20px;background:#E8C46A;border:0;border-radius:10px">Дозволити</button></form>'
+                    "<p style=\"color:#9AA0AC\">Код діє 10 хвилин і лише для цього запиту.</p>")
             return self._raw(200, _page("Доступ до Pocket AGI", body).encode()) or True
         return False
 
@@ -1361,23 +1467,23 @@ class MCP(Base):
             self._consumed = True
         except ValueError:
             return self._send(400, {"error": "invalid_request"}) or True
+        res = self._resource()
+        if not res:
+            return self._send(503, {"error": "temporarily_unavailable",
+                                    "error_description": "постійна адреса моста не налаштована"}) or True
         if path == "/register":
             try:
                 return self._send(201, oauth_register(json.loads(raw or b"{}"))) or True
             except (ValueError, TypeError) as e:
-                return self._send(400, {"error": "invalid_client_metadata", "error_description": str(e)}) or True
+                return self._send(400, {"error": "invalid_redirect_uri", "error_description": str(e)}) or True
         form = {k: v[0] for k, v in urllib.parse.parse_qs(raw.decode("utf-8", "replace")).items()}
         if path == "/token":
             try:
-                return self._send(200, oauth_token(form)) or True
+                return self._send(200, oauth_token(form, res)) or True
             except ValueError as e:
                 return self._send(400, {"error": str(e)}) or True
-        q = {k: v for k, v in form.items() if k != "pair_code"}
-        client, err = oauth_check_request(q)
-        if err:
-            return self._raw(400, _page("Помилка", f"<p>{html.escape(err)}</p>").encode()) or True
         try:
-            target = oauth_approve(q, form.get("pair_code", ""))
+            target = oauth_approve(form.get("rid", ""), form.get("consent_code", ""))
         except PermissionError as e:
             return self._raw(403, _page("Не дозволено", f"<p>{html.escape(str(e))}</p>"
                                         '<p><a style="color:#E8C46A" href="javascript:history.back()">Назад</a></p>').encode()) or True
@@ -1671,11 +1777,19 @@ def main(argv):
         save_conf(conf)
         new = load_conf()
         print_agents({**new, "agents": {argv[1]: new["agents"][argv[1]]}})
+    elif cmd == "consent":
+        r = oauth_consent_code()
+        if not r:
+            print("Немає запиту згоди. Спершу натисніть «Підключити» в Claude — відкриється сторінка моста.")
+        else:
+            print(f"Запит №{r[0]}: код згоди {r[1]} (діє ще {r[2] // 60} хв, один раз). Нікому не пересилайте.")
+    elif cmd == "oauth-revoke":
+        print(f"Відкликано сесій OAuth: {oauth_revoke_all()}. Claude доведеться підключитися заново.")
     elif cmd == "connector":
         # Адреса для «Add custom connector» у claude.ai: без токена, вхід через OAuth
         pub = public_url(conf)
         print(f"Адреса конектора для claude.ai: {pub + '/mcp' if pub else '(тунель ще не запущено)'}")
-        print(f"Вхід: на сторінці моста введіть код із «python ~/pocket_mcp.py pair». Доступ отримає ШІ «{OAUTH_AGENT}».")
+        print(f"Вхід: на сторінці моста введіть код із «python ~/pocket_mcp.py consent». Доступ отримає ШІ «{OAUTH_AGENT}».")
     elif cmd == "diag":
         # Останні запити до моста (без токенів): чим закінчилось підключення конектора
         n = int(argv[1]) if len(argv) > 1 and argv[1].isdigit() else 30
