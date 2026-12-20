@@ -273,5 +273,52 @@ class OAuthTest(unittest.TestCase):
         self.assertEqual(200, st)
 
 
+
+class MigrationFrom641Test(unittest.TestCase):
+    """Перехід 6.4.1 → 6.5.0: токени старого формату (без сесії, aud і id ШІ) більше не діють,
+    а новий вхід після згоди працює (рев'ю Атласа)."""
+
+    def test_old_641_tokens_rejected_and_new_login_works(self):
+        home = Path(tempfile.mkdtemp())
+        (home / "AI").mkdir()
+        port = free()
+        base = f"http://127.0.0.1:{port}"
+        (home / ".pocket_mcp_agents.json").write_text(json.dumps({"public_url": base, "agents": {"claude": {
+            "token": LEGACY, "id": "aid-1", "read": [str(home / "AI")], "write": []}}}))
+        old_access, old_refresh = "old-access-" + "a" * 30, "old-refresh-" + "b" * 30
+        h = lambda t: hashlib.sha256(t.encode()).hexdigest()
+        far = time.time() + 86400
+        (home / ".pocket_mcp_oauth.json").write_text(json.dumps({  # точний формат 6.4.1
+            "clients": {"c_old": {"redirect_uris": [CB], "created": time.time(), "name": "Claude"}},
+            "codes": {},
+            "tokens": {h(old_access): {"agent": "claude", "cid": "c_old", "kind": "access", "exp": far},
+                       h(old_refresh): {"agent": "claude", "cid": "c_old", "kind": "refresh", "exp": far}}}))
+        env = dict(os.environ, HOME=str(home), POCKET_PORT=str(port), POCKET_ADMIN_PORT=str(free()))
+        proc = subprocess.Popen([sys.executable, str(BRIDGE)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(100):
+                try:
+                    socket.create_connection(("127.0.0.1", port), .2).close(); break
+                except OSError:
+                    time.sleep(.05)
+            st, _, _ = http("POST", base + "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                            headers={"Authorization": "Bearer " + old_access})
+            self.assertEqual(401, st)
+            st, _, _ = http("POST", base + "/token", {"grant_type": "refresh_token", "client_id": "c_old",
+                            "refresh_token": old_refresh}, form=True)
+            self.assertEqual(400, st)
+            # старий файл після першого звернення очищено від токенів без сесії
+            self.assertEqual({}, json.loads((home / ".pocket_mcp_oauth.json").read_text())["tokens"])
+            # новий штатний вхід працює
+            t = OAuthTest()
+            t.base, t.res, t.env = base, base + "/mcp", env
+            cid, tok = t.login()
+            st, _, _ = http("POST", base + "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                            headers={"Authorization": "Bearer " + tok["access_token"]})
+            self.assertEqual(200, st)
+        finally:
+            proc.terminate(); proc.wait(5)
+
+
 if __name__ == "__main__":
     unittest.main()
