@@ -47,7 +47,7 @@ EXECUTORS = {"Pocket AGI", "Claude", "GPT", "Власник"}
 PROJECTS = {"Pocket AGI", "ACOS", "Відео", "Ігри", "Lirnyk", "Sonic Control"}
 PRIORITIES = {"Високий", "Середній", "Низький"}
 SAFE_NAME = re.compile(r"^[^/\\\x00]{1,180}$")
-HUB_VERSION = "2.0.1"
+HUB_VERSION = "2.0.2"
 PROTOCOL = 2
 MAX_SKEW = 60                      # с: запит v2, старший (або «молодший») за це, відкидається
 IDEM_PATH = os.path.join(DD, "run", "hub_idempotency.json")
@@ -223,6 +223,21 @@ def task_summary(page):
 # База «Завдання ШІ»: джерело даних (data source) — запасне, якщо в notion_sync його не задано.
 TASKS_DS = E.get("HUB_TASKS_DS", "42d8c17e-165f-81e8-9c14-000b91d5dea0")
 OLD_API = "2022-06-28"      # у новіших версіях Notion /v1/databases/<id>/query — «Invalid request URL»
+
+
+# notion_sync (розмова, нові повідомлення) кличе Notion без версії. Для запитів, які в новій версії API
+# дають «Invalid request URL», хаб явно ставить стару версію. Запити з указаною версією не змінюються.
+_ns_call = ns.call
+_COMPAT = (re.compile(r"/v1/databases/[^/]+/query"), re.compile(r"/v1/pages"))
+
+
+def _call_compat(method, path, body=None, *rest, **kw):
+    if not rest and not kw and any(r.fullmatch(path) for r in _COMPAT):
+        return _ns_call(method, path, body, OLD_API)
+    return _ns_call(method, path, body, *rest, **kw)
+
+
+ns.call = _call_compat
 
 
 def list_tasks():

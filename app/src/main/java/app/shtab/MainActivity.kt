@@ -13,6 +13,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -69,6 +70,14 @@ fun statusColor(s: String) = when (s) {
 }
 
 class MainActivity : ComponentActivity() {
+    // «Кадр» (вкладка «Відео») живе тут же: його серії, журнал і чернетки зберігаються в «Штабі».
+    private val studio: app.kadr.StudioModel by viewModels()
+
+    override fun onStop() {
+        studio.saveDraft()
+        super.onStop()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -83,14 +92,14 @@ class MainActivity : ComponentActivity() {
         }
         val hub = Hub(this)
         val bridge = Bridge(this)
-        setContent { MaterialTheme(colorScheme = Colors) { App(hub, bridge) } }
+        setContent { MaterialTheme(colorScheme = Colors) { App(hub, bridge, studio) } }
     }
 }
 
-enum class Tab(val label: String) { INBOX("Від мене"), CHAT("Розмова"), TASKS("Задачі"), AGI("Pocket AGI"), FILES("Файли"), ACCESS("Доступи"), SETTINGS("Налашт.") }
+enum class Tab(val label: String) { INBOX("Від мене"), CHAT("Розмова"), TASKS("Задачі"), VIDEO("Відео"), AGI("Pocket AGI"), FILES("Файли"), ACCESS("Доступи"), SETTINGS("Налашт.") }
 
 @Composable
-fun App(hub: Hub, bridge: Bridge) {
+fun App(hub: Hub, bridge: Bridge, studio: app.kadr.StudioModel) {
     var tab by rememberSaveable { mutableStateOf(if (hub.token.isBlank()) Tab.SETTINGS else Tab.CHAT) }
     var showPanel by remember { mutableStateOf(false) }
     var inbox by remember { mutableStateOf(0) }
@@ -125,6 +134,7 @@ fun App(hub: Hub, bridge: Bridge) {
                                     Tab.INBOX -> Icons.Filled.Notifications
                                     Tab.CHAT -> Icons.Filled.Face
                                     Tab.TASKS -> Icons.Filled.List
+                                    Tab.VIDEO -> Icons.Filled.PlayArrow
                                     Tab.AGI -> Icons.Filled.Home
                                     Tab.FILES -> Icons.Filled.Email
                                     Tab.ACCESS -> Icons.Filled.Lock
@@ -143,6 +153,7 @@ fun App(hub: Hub, bridge: Bridge) {
                 Tab.INBOX -> InboxScreen(hub, bridge, snack, openChat = { tab = Tab.CHAT }) { inbox = it }
                 Tab.CHAT -> ChatScreen(hub, snack)
                 Tab.TASKS -> TasksScreen(hub, snack)
+                Tab.VIDEO -> MaterialTheme(colorScheme = app.kadr.palette) { app.kadr.Kadr(studio, hub.token) }
                 Tab.AGI -> AgiScreen(hub, snack) { showPanel = true }
                 Tab.FILES -> FilesScreen(hub, snack)
                 Tab.ACCESS -> AccessScreen(bridge, snack)

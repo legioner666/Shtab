@@ -168,6 +168,12 @@ class HubV2Test(unittest.TestCase):
         self.v2("POST", "/api/tasks", json.dumps({"title": "T", "executor": "GPT"}).encode())
         self.assertEqual(("/v1/pages", "2022-06-28"), ns.CALLS[-1])
 
+    def test_chat_list_gets_old_api_version(self):
+        ns.CALLS.clear()
+        st, d, _ = self.v2("GET", "/api/chat")
+        self.assertEqual(200, st, d)
+        self.assertEqual(("/v1/databases/chat/query", "2022-06-28"), ns.CALLS[-1])
+
     # --- файли через v2 ---
     def test_file_upload_v2(self):
         os.environ["HUB_FILES_BASE"] = ns.DD

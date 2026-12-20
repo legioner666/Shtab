@@ -48,7 +48,7 @@ def log(m):
 
 
 def chat_list(n):
-    return []
+    return call("POST", "/v1/databases/chat/query", {"page_size": n}).get("results", [])
 
 
 def chat_post(author, to, text):
