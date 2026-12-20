@@ -276,7 +276,9 @@ class BridgeTest(unittest.TestCase):
         t = self.token_of("idtester")
         pid = pocket["id"].replace("-", "")
         # id сторінки, що закінчується на цифру, більше не стає «задачею №<цифра>»
-        out, err = self.tool(t, "shtab_update_task", {"task_id": pid[:-1] + "1", "status": "В роботі"})
+        # остання цифра мусить відрізнятися від справжньої, інакше це той самий id (uuid закінчується на «1» у 1 з 16 запусків)
+        wrong = pid[:-1] + ("2" if pid[-1] == "1" else "1")
+        out, err = self.tool(t, "shtab_update_task", {"task_id": wrong, "status": "В роботі"})
         self.assertTrue(err)
         self.assertNotIn("AGI-TASK", out)  # не підмінилось на іншу задачу
         for bad in ("abc2", "12abc", "task 1"):

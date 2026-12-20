@@ -42,6 +42,7 @@ import androidx.compose.material.icons.automirrored.filled.List
 @Composable fun Editor(vm:StudioModel,e:Episode,exit:()->Unit) {
     var apply by remember { mutableStateOf<Ticket?>(null) }
     var deleting by remember { mutableStateOf(false) }
+    var quick by remember { mutableStateOf<Brief?>(null) }
     val new=e.rev==0L
     val focused=WindowInsets.ime.getBottom(androidx.compose.ui.platform.LocalDensity.current)>0
     val focus=androidx.compose.ui.platform.LocalFocusManager.current
@@ -64,7 +65,7 @@ import androidx.compose.material.icons.automirrored.filled.List
         }
         Column(Modifier.fillMaxSize().padding(horizontal=18.dp)) {
             if(!new && !focused) {
-                Choices(listOf("Картка","Перевірка","Штаб"),vm.section,!vm.busy) {
+                Choices(listOf("Картка","Перевірка","Завдання ШІ"),vm.section,!vm.busy) {
                     if(it==0) vm.group=null
                     vm.section=it
                 }
@@ -100,11 +101,13 @@ import androidx.compose.material.icons.automirrored.filled.List
             } else if(vm.section==0 && !focused) {
                 val hasTask=vm.studio.tickets.any { it.episodeId==e.id }
                 val response=vm.studio.response(e.id)
-                val start=e.count==1 && e.stage==Stage.IDEA && !hasTask
                 when {
                     vm.group!=null -> Secondary("До картки",!vm.busy) { vm.group=null }
                     response!=null -> Action("Застосувати відповідь",Icons.Default.CheckCircle,!vm.busy) {apply=response}
-                    start -> Action("Підготувати сценарій",Icons.Default.Edit,!vm.busy) { vm.section=2 }
+                    !hasTask -> Action("Попросити сценарій",Icons.Default.Edit,!vm.busy && vm.sending!=e.id) {
+                        if(vm.connected && vm.notion) quick=Brief(Template.SCRIPT,45,"Claude")
+                        else { vm.brief=Brief(Template.SCRIPT,45,"Claude");vm.section=2 }
+                    }
                     else -> Action("До перевірки",Icons.Default.CheckCircle,!vm.busy) { vm.section=1 }
                 }
                 Spacer(Modifier.height(12.dp))
@@ -112,6 +115,7 @@ import androidx.compose.material.icons.automirrored.filled.List
         }
     }
     apply?.let { ApplyReply(vm,e,it) {apply=null} }
+    quick?.let { b -> QuickScript(vm,e,b,{quick=null}) { quick=it } }
     if(deleting) Ask("Видалити серію?","Картку, її журнал і локальні зв’язки із завданнями буде видалено. Файли й завдання в Штабі залишаться.","Видалити",{deleting=false},true) {
         deleting=false;vm.remove()
     }
@@ -119,7 +123,8 @@ import androidx.compose.material.icons.automirrored.filled.List
 
 @Composable private fun Basics(vm:StudioModel) {
     val d=vm.draft
-    Field(d.title,"Назва серії",enabled=!vm.busy,placeholder="Наприклад, The Little Rain Cloud") { vm.edit(d.copy(title=it)) }
+    Field(d.title,"Назва серії (обов’язково)",enabled=!vm.busy,placeholder="Наприклад, The Little Rain Cloud") { vm.edit(d.copy(title=it)) }
+    if(d.title.isBlank()) Hint("Без назви серію не створити.",Gold)
     Subhead("Канал")
     Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min).selectableGroup(),horizontalArrangement=Arrangement.spacedBy(12.dp)) {
         Channel.entries.forEach { channel ->
@@ -186,6 +191,13 @@ import androidx.compose.material.icons.automirrored.filled.List
                 Text(ticket.title,maxLines=2,overflow=TextOverflow.Ellipsis)
             }
             Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight,null,tint=Mint)
+        }
+        if(ticket.result.isNotBlank()) Panel {
+            var full by rememberSaveable(ticket.id) { mutableStateOf(false) }
+            Label("Відповідь · ${ticket.agent}",Mint)
+            SelectionContainer { Text(ticket.result,fontSize=15.sp,lineHeight=22.sp,
+                maxLines=if(full) Int.MAX_VALUE else 8,overflow=TextOverflow.Ellipsis) }
+            TextButton({full=!full}) { Text(if(full) "Згорнути" else "Показати все") }
         }
     }
     Column(Modifier.fillMaxWidth().clip(Rounded).background(CardBg)) {
@@ -398,4 +410,20 @@ import androidx.compose.material.icons.automirrored.filled.List
     move?.let { s -> Ask("Змінити етап?","Новий етап «${s.label}». Чинне підтвердження буде скасовано.","Змінити",{move=null}) {
         move=null;vm.commit(Change.Move(s))
     } }
+}
+
+@Composable private fun QuickScript(vm:StudioModel,e:Episode,b:Brief,close:()->Unit,change:(Brief)->Unit) {
+    val order=b.render(e)
+    AlertDialog(onDismissRequest=close,containerColor=CardBg,
+        title={Text("Попросити сценарій?")},
+        text={Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(12.dp)) {
+            Label("Хто напише")
+            OptionGrid(listOf("Claude","GPT"),listOf("Claude","GPT").indexOf(b.executor),!vm.busy) { change(b.copy(executor=listOf("Claude","GPT")[it])) }
+            Label("Тривалість")
+            Choices(durations.map { "$it с" },durations.indexOf(b.seconds),!vm.busy) { change(b.copy(seconds=durations[it])) }
+            if(e.description.isBlank()) Hint("Порада: додай «Опис» у картці (наприклад, «будую дах»), щоб ШІ знав, про що відео.",Gold)
+            else Hint("Опис серії піде в завдання. Відео й обкладинка залишаться на телефоні.")
+        }},
+        confirmButton={ TextButton({ close();vm.brief=b;vm.send(order) },enabled=!vm.busy && vm.sending!=e.id) { Text("Передати") } },
+        dismissButton={ TextButton(close) { Text("Скасувати") } })
 }

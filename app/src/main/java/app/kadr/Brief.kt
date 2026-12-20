@@ -11,7 +11,8 @@ enum class Template(val label:String, val timed:Boolean, val instruction:String)
 
 val durations = listOf(15,30,45,60)
 
-// The only automatic inputs are the public title, the channel and the selected options.
+// Automatic inputs: the public title, the public description (if any), the channel and the selected options.
+// Private notes, files and rights never leave the phone.
 data class Brief(val template:Template=Template.SCRIPT, val seconds:Int=45,
     val executor:String="GPT", val heading:String?=null, val details:String?=null) {
     val edited get() = heading!=null || details!=null
@@ -23,6 +24,7 @@ data class Brief(val template:Template=Template.SCRIPT, val seconds:Int=45,
         val text = details ?: if(template==Template.CUSTOM) "" else buildString {
             appendLine("${e.channel.label} · «${e.title}»")
             if(template.timed) appendLine("Тривалість — $seconds с.")
+            if(e.description.isNotBlank()) appendLine("Про що відео: ${e.description.trim().take(1500)}")
             appendLine(audience)
             appendLine(template.instruction)
             append("Запиши відповідь у поле «Результат» цієї задачі. Без публікації та платних дій.")

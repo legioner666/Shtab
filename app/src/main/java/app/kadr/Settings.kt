@@ -168,7 +168,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
     }
 }
 
-@Composable private fun OptionGrid(labels:List<String>,selected:Int,enabled:Boolean,onClick:(Int)->Unit) {
+@Composable internal fun OptionGrid(labels:List<String>,selected:Int,enabled:Boolean,onClick:(Int)->Unit) {
     Column(Modifier.fillMaxWidth().selectableGroup(),verticalArrangement=Arrangement.spacedBy(8.dp)) {
         labels.indices.chunked(2).forEach { pair ->
             Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
