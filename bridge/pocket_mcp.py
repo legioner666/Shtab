@@ -39,7 +39,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "6.3.3"
+VERSION = "6.3.4"
 HOME = Path("~").expanduser()
 CONF = HOME / ".pocket_mcp_agents.json"
 ADMIN_FILE = HOME / ".pocket_mcp_admin"
@@ -60,6 +60,9 @@ MAX_ROWS, MAX_BYTES, MAX_WRITE = 200, 200_000, 2_000_000
 MAX_BINARY = 5 * 1024 * 1024
 MAX_ENCODED = 4 * ((MAX_BINARY + 2) // 3)
 PROTOCOL = "2025-06-18"
+# Версії MCP, які міст підтримує. На невідому версію клієнта відповідаємо своєю (вимога специфікації),
+# а не повторюємо будь-який рядок, який прислали.
+SUPPORTED_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
 # Notion databases of «Штаб»
 NOTION_API = os.environ.get("POCKET_NOTION_API", "https://api.notion.com/v1")
@@ -1030,7 +1033,9 @@ def handle_rpc(ag, msg):
         return err(-32001, "access expired")
     tools = tools_for(ag)
     if method == "initialize":
-        result = {"protocolVersion": params.get("protocolVersion", PROTOCOL), "capabilities": {"tools": {}},
+        asked = params.get("protocolVersion")
+        result = {"protocolVersion": asked if asked in SUPPORTED_PROTOCOLS else PROTOCOL,
+                  "capabilities": {"tools": {"listChanged": False}},
                   "serverInfo": {"name": "pocket-agi", "version": VERSION},
                   "instructions": "Access to the owner's phone (Pocket AGI) and, if allowed, «Штаб» tasks and chat. "
                                   "Call list_roots first. Never move, trash or overwrite without the owner's request. "
@@ -1134,19 +1139,28 @@ class MCP(Base):
         agent = current()[1].get(self.path.split("?")[0].rstrip("/") or "/")
         return agent if agent and not agent.expired() else None
 
+    rpc_note = ""
+
     def _req_log(self, code):
+        """Діагностика підключень (v6.3.4): лише метаданні, без токенів, аргументів і вмісту відповіді."""
         try:
             REQ_LOG.parent.mkdir(exist_ok=True)
             if REQ_LOG.exists() and REQ_LOG.stat().st_size > 500_000:
                 REQ_LOG.replace(REQ_LOG.with_suffix(".old"))
+            h = self.headers
+            has = lambda k: "так" if h.get(k) else "ні"
             with open(REQ_LOG, "a") as f:
                 f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {self.command} {_mask(self.path)} → {code} "
-                        f"ua={self.headers.get('User-Agent', '-')[:60]!r} accept={self.headers.get('Accept', '-')[:60]!r} "
-                        f"te={self.headers.get('Transfer-Encoding', '-')} len={self.headers.get('Content-Length', '-')}\n")
+                        f"{self.rpc_note} ua={h.get('User-Agent', '-')[:60]!r} accept={h.get('Accept', '-')[:60]!r} "
+                        f"ct={h.get('Content-Type', '-')[:40]!r} te={h.get('Transfer-Encoding', '-')} len={h.get('Content-Length', '-')} "
+                        f"auth={has('Authorization')} session={has('Mcp-Session-Id')} "
+                        f"proto_hdr={h.get('MCP-Protocol-Version', '-')[:20]} origin={h.get('Origin', '-')[:40]}\n")
         except Exception:
             pass
 
     def do_GET(self):
+        # Окремого SSE-потоку міст не відкриває: 405 + Allow, як дозволяє специфікація Streamable HTTP.
+        self.extra_headers = {"Allow": "POST, OPTIONS"}
         self._send(405 if self._agent() else 404)
 
     do_DELETE = do_GET
@@ -1182,6 +1196,11 @@ class MCP(Base):
         if msg.get("method") == "initialize":
             self.extra_headers = {"Mcp-Session-Id": secrets.token_hex(16)}
         r = handle_rpc(ag, msg)
+        p = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        self.rpc_note = (f"rpc={str(msg.get('method', '-'))[:40]} id={'так' if 'id' in msg else 'ні'}"
+                         + (f" asked={str(p.get('protocolVersion', '-'))[:20]} client={str((p.get('clientInfo') or {}).get('name', '-'))[:30]!r}"
+                            if msg.get("method") == "initialize" else "")
+                         + (f" err={r['error']['code']}" if isinstance(r, dict) and "error" in r else ""))
         return self._send(200, r) if r is not None else self._send(202)
 
 
@@ -1399,6 +1418,12 @@ def main(argv):
         save_conf(conf)
         new = load_conf()
         print_agents({**new, "agents": {argv[1]: new["agents"][argv[1]]}})
+    elif cmd == "diag":
+        # Останні запити до моста (без токенів): чим закінчилось підключення конектора
+        n = int(argv[1]) if len(argv) > 1 and argv[1].isdigit() else 30
+        lines = REQ_LOG.read_text(errors="replace").splitlines()[-n:] if REQ_LOG.exists() else ["(журнал порожній)"]
+        print(f"Bridge v{VERSION}, протокол {PROTOCOL}, журнал {REQ_LOG}")
+        print("\n".join(lines))
     elif cmd == "serve":
         admin_token()
         print_agents(conf)
