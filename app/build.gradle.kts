@@ -11,8 +11,8 @@ android {
         applicationId = "app.shtab"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.6.0"
+        versionCode = 9
+        versionName = "0.6.3"
     }
     // Спільний ключ підпису: збірки звідси і з GitHub Actions оновлюють одна одну без перевстановлення.
     signingConfigs {
@@ -45,4 +45,6 @@ dependencies {
     implementation("androidx.compose.material:material-icons-core")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7")
+    implementation("androidx.media3:media3-exoplayer:1.5.1")
+    implementation("androidx.media3:media3-ui:1.5.1")
 }

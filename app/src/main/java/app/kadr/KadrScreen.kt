@@ -33,15 +33,15 @@ import kotlinx.coroutines.withContext
 /** «Кадр» усередині «Штабу»: вкладка «Відео». Окремого застосунку більше немає. */
 @Composable
 fun Kadr(vm:StudioModel, hubCode:String="") {
-    // Один код спарювання на весь «Штаб»: «Кадр» підключається сам, повторно вводити код не треба.
-    LaunchedEffect(hubCode, vm.connected, vm.loaded) {
-        if(hubCode.isNotBlank() && vm.loaded && !vm.connected && !vm.busy) vm.pair(hubCode)
+    // Один код спарювання на весь «Штаб»: якщо «Відео» ще не спарене, підключається кодом «Штабу».
+    LaunchedEffect(hubCode, vm.loaded, vm.paired) {
+        if(hubCode.isNotBlank() && vm.loaded && !vm.paired) vm.pair(hubCode)
     }
     var leave by rememberSaveable { mutableStateOf(false) }
     val current=vm.base
     val exit={
         if(!vm.busy) {
-            if((vm.dirty && vm.draft!=current) || vm.brief?.edited==true) leave=true else vm.close()
+            if(vm.dirty && vm.draft!=current) leave=true else vm.close()
         }
     }
     BackHandler(enabled=current!=null || vm.tab!=0 || vm.busy) {
@@ -61,7 +61,7 @@ fun Kadr(vm:StudioModel, hubCode:String="") {
                 val names=listOf("Студія","Журнал","Штаб","Опції")
                 listOf(0,2,1,3).forEach { i ->
                     NavigationBarItem(selected=vm.tab==i,onClick={ vm.tab=i },enabled=!vm.busy,
-                        icon={ Icon(icons[i],null) },label={ Text(names[i],fontSize=12.sp) },
+                        icon={ Icon(icons[i],null) },alwaysShowLabel=androidx.compose.ui.platform.LocalDensity.current.fontScale<1.6f,label={ Text(names[i],fontSize=12.sp,lineHeight=14.sp,textAlign=androidx.compose.ui.text.style.TextAlign.Center) },
                         colors=NavigationBarItemDefaults.colors(selectedIconColor=Gold,selectedTextColor=Gold,
                             indicatorColor=Gold.copy(alpha=.12f),unselectedIconColor=Dim,unselectedTextColor=Dim))
                 }
@@ -76,12 +76,13 @@ fun Kadr(vm:StudioModel, hubCode:String="") {
                         Spacer(Modifier.width(10.dp))
                         if(vm.notice.isNotEmpty()) StatusLine(vm.notice,Modifier.weight(1f).heightIn(min=48.dp))
                         else Text("Кадр",Modifier.weight(1f),fontWeight=FontWeight.Bold,fontSize=24.sp,letterSpacing=(-.7).sp)
-                        if(vm.tab!=2 && vm.notice.isEmpty()) Box(Modifier.widthIn(max=178.dp).clip(CircleShape).clickable(enabled=!vm.busy,onClickLabel="Перейти до Штабу") { vm.tab=2 }
+                        if(vm.tab!=2 && vm.notice.isEmpty()) Box(Modifier.widthIn(max=if(androidx.compose.ui.platform.LocalDensity.current.fontScale>1.5f) 139.dp else 178.dp).clip(CircleShape).clickable(enabled=!vm.busy,onClickLabel="Перейти до Штабу") { vm.tab=2 }
                             .heightIn(min=48.dp),contentAlignment=Alignment.Center) {
                             when {
                                 vm.connected && vm.notion -> Badge("Штаб на зв’язку",Mint)
                                 vm.connected -> Badge("Без Notion",Gold)
-                                else -> Badge("Підключити Штаб",Dim)
+                            vm.paired -> Badge("Штаб офлайн",Gold)
+                                else -> Badge(if(androidx.compose.ui.platform.LocalDensity.current.fontScale>1.5f) "Офлайн" else "Підключити Штаб",Dim)
                             }
                         }
                     }
@@ -97,10 +98,10 @@ fun Kadr(vm:StudioModel, hubCode:String="") {
                     }
                 } else key(current.id) { Editor(vm,current,exit) }
             }
-            if(vm.busy) LinearProgressIndicator(Modifier.fillMaxWidth().align(Alignment.TopCenter))
+            if(vm.busy || vm.hubBusy) LinearProgressIndicator(Modifier.fillMaxWidth().align(Alignment.TopCenter))
         }
     }
-    if(leave) Ask("Вийти без збереження?","Незбережені зміни й текст непереданого завдання буде втрачено. Оригінали файлів залишаться на пристрої.","Вийти",{leave=false},true) {
+    if(leave) Ask("Вийти без збереження?","Незбережені зміни картки буде втрачено. Оригінали файлів залишаться на пристрої.","Вийти",{leave=false},true) {
         leave=false;vm.close()
     }
     if(vm.problem.isNotEmpty()) AlertDialog(onDismissRequest={vm.problem=""},containerColor=CardBg,
@@ -202,6 +203,7 @@ fun Kadr(vm:StudioModel, hubCode:String="") {
     }
 }
 
+@Composable fun coverWidth()=if(androidx.compose.ui.platform.LocalDensity.current.fontScale>1.5f) 150.dp else 92.dp
 @Composable fun Thumb(vm:StudioModel,clip:Clip,modifier:Modifier,channel:Channel=Channel.FUL) {
     var image by remember(clip) { mutableStateOf<android.graphics.Bitmap?>(null) }
     LaunchedEffect(clip) {
@@ -211,17 +213,22 @@ fun Kadr(vm:StudioModel, hubCode:String="") {
         val bitmap=image
         if(bitmap!=null) Image(bitmap.asImageBitmap(),"Обкладинка",Modifier.fillMaxSize(),contentScale=ContentScale.Crop)
         else if(clip.present) Icon(Icons.Default.Info,"Без попереднього перегляду",tint=Dim)
-        else Viewfinder(Modifier.fillMaxSize(),channel==Channel.PIP)
+        else Column(Modifier.padding(4.dp),horizontalAlignment=Alignment.CenterHorizontally) {
+            Icon(Icons.Default.AddCircle,null,tint=channel.color)
+            Text("Немає обкладинки",fontSize=11.sp,lineHeight=14.sp,color=Dim,textAlign=androidx.compose.ui.text.style.TextAlign.Center)
+        }
     }
 }
 
 @Composable fun EpisodeRow(e:Episode,vm:StudioModel) {
-    val latest=vm.studio.tickets.firstOrNull { it.episodeId==e.id }
+    val latest=vm.studio.tickets.firstOrNull { it.episodeId==e.id && it.pending }
+        ?: vm.studio.response(e.id) ?: vm.studio.tickets.firstOrNull { it.episodeId==e.id }
     val review=e.stage in listOf(Stage.APPROVED,Stage.READY,Stage.PUBLISHED) || e.count==6 || e.stage==Stage.FIX
-    val task=latest!=null && !review
+    val task=latest!=null && (!review || latest.pending || latest.result.isNotBlank())
     val script=latest==null && e.stage==Stage.IDEA && e.count==1
     val next=when {
         task && !latest?.result.isNullOrBlank() -> "Відкрити відповідь"
+        latest?.pending==true -> "Перевірити передачу"
         task -> "Завдання · ${latest?.status}"
         script -> "Підготувати сценарій"
         else -> e.nextStep
@@ -229,7 +236,7 @@ fun Kadr(vm:StudioModel, hubCode:String="") {
     Column(Modifier.fillMaxWidth().clip(Rounded).background(CardBg)) {
         Row(Modifier.fillMaxWidth().clickable(enabled=!vm.busy,onClickLabel="Відкрити серію") { vm.open(e) }
             .padding(15.dp),horizontalArrangement=Arrangement.spacedBy(14.dp),verticalAlignment=Alignment.CenterVertically) {
-            Thumb(vm,e.cover,Modifier.size(82.dp,96.dp),e.channel)
+            Thumb(vm,e.cover,Modifier.width(coverWidth()).heightIn(min=96.dp).then(if(e.cover.present) Modifier.height(96.dp) else Modifier),e.channel)
             Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(6.dp)) {
                 Label(e.channel.label,e.channel.color)
                 Text(e.title,fontWeight=FontWeight.Bold,fontSize=18.sp,lineHeight=22.sp,maxLines=2,overflow=TextOverflow.Ellipsis)
@@ -245,7 +252,8 @@ fun Kadr(vm:StudioModel, hubCode:String="") {
         HorizontalDivider(color=Edge)
         Row(Modifier.fillMaxWidth().clickable(enabled=!vm.busy) {
             when {
-                task || script -> vm.open(e,2)
+                task -> vm.inbox(e)
+                script -> vm.open(e,2)
                 e.count<6 -> { vm.open(e);e.firstMissing()?.let { vm.goTo(it) } }
                 else -> vm.open(e,1)
             }

@@ -78,6 +78,26 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
+    override fun onStart() {
+        super.onStart()
+        studio.foreground()
+    }
+
+    /** Сповіщення «Кадру» («Готово: …») відкриває вкладку «Відео» з потрібною серією. */
+    private val openVideo = mutableStateOf(0)
+    private fun route(source: Intent?) {
+        if (source?.action == app.kadr.StatusSync.OPEN) {
+            source.getStringExtra("episode")?.let(studio::openFromNotice)
+            source.removeExtra("episode")
+            openVideo.value++
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        route(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -90,21 +110,23 @@ class MainActivity : ComponentActivity() {
                 requestPermissions(arrayOf(permission), 1)
             }
         }
+        if (savedInstanceState == null) route(intent)
         val hub = Hub(this)
         val bridge = Bridge(this)
-        setContent { MaterialTheme(colorScheme = Colors) { App(hub, bridge, studio) } }
+        setContent { MaterialTheme(colorScheme = Colors) { App(hub, bridge, studio, openVideo.value) } }
     }
 }
 
 enum class Tab(val label: String) { INBOX("Від мене"), CHAT("Розмова"), TASKS("Задачі"), VIDEO("Відео"), AGI("Pocket AGI"), FILES("Файли"), ACCESS("Доступи"), SETTINGS("Налашт.") }
 
 @Composable
-fun App(hub: Hub, bridge: Bridge, studio: app.kadr.StudioModel) {
+fun App(hub: Hub, bridge: Bridge, studio: app.kadr.StudioModel, openVideo: Int = 0) {
     var tab by rememberSaveable { mutableStateOf(if (hub.token.isBlank()) Tab.SETTINGS else Tab.CHAT) }
     var showPanel by remember { mutableStateOf(false) }
     var inbox by remember { mutableStateOf(0) }
     var touched by rememberSaveable { mutableStateOf(false) }
     val snack = remember { SnackbarHostState() }
+    LaunchedEffect(openVideo) { if (openVideo > 0) { tab = Tab.VIDEO; touched = true } }
     // Є що вирішити — Штаб відкривається одразу на «Від мене»
     LaunchedEffect(Unit) {
         while (true) {
