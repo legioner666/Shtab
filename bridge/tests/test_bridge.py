@@ -252,6 +252,23 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.http(self.mp, f"/{g}/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"})[0], 404)
         self.assertEqual(self.admin("/agents/gemini/delete", {})[0], 200)
 
+    def test_messenger(self):
+        import shutil
+        st, a = self.admin("/agents", {"name": "atlas", "read": [str(self.home / "AI")], "shtab": True})
+        self.assertEqual(st, 200)
+        self.addCleanup(self.admin, "/agents/atlas/delete", {})
+        g = self.token_of("atlas")
+        self.assertTrue(self.tool(g, "messenger_send", {"text": "йо"})[1])          # модуля ще немає
+        d = self.home / "pocket-agi" / "daemon"
+        d.mkdir(exist_ok=True)
+        shutil.copy(HERE.parent.parent / "daemon" / "messenger.py", d)
+        self.assertIn("sent as GPT → Дошка", self.tool(g, "messenger_send", {"text": "йо"})[0])
+        self.assertIn("GPT: йо", self.tool(g, "messenger_read", {"chat": "Дошка"})[0])
+        self.assertFalse(self.tool(g, "messenger_send", {"text": "psst", "to": "Claude"})[1])
+        self.assertIn("Claude: 0 new", self.tool(g, "messenger_read", {})[0])
+        self.assertTrue(self.tool(g, "messenger_send", {"text": "сам собі", "to": "GPT"})[1])
+        self.assertNotIn("messenger_send", self.tools("CL"))                          # без доступу до Штабу
+
     def test_owner_reply(self):
         data = {"code": "AGI-TASK-3", "reply": "first", "status": "В роботі"}
         self.assertEqual(self.admin("/task", data, "bad")[0], 403)

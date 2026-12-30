@@ -20,6 +20,15 @@ GET  /api/files/<name>            завантажити файл
 POST /api/files?name=<name>       вивантажити файл (тіло — вміст)
 GET  /api/chat                    спільна розмова (останні повідомлення)
 POST /api/chat                    нове повідомлення від власника {text, to}
+POST /api/tasks/<id>              змінити задачу {status, executor, priority, reply}
+GET  /api/team                    пауза Pocket AGI й поточна тема обговорення
+POST /api/team                    {paused: true|false}
+POST /api/talk                    почати тему {topic, who, limit}
+POST /api/talk/finish             завершити з підсумком
+POST /api/talk/stop               зупинити без підсумку
+GET  /api/msg/rooms               дошка й особисті чати (лише на телефоні)
+GET  /api/msg?room=<кімната>      повідомлення кімнати
+POST /api/msg                     написати від власника {to, text}
 """
 import base64
 import hashlib
@@ -37,6 +46,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import notion_sync as ns  # noqa: E402
+import messenger as ms  # noqa: E402
+import team as tm  # noqa: E402
 
 E = os.environ
 AGI, DD = ns.AGI, ns.DD
@@ -58,8 +69,11 @@ MAX_UPLOAD = 25 * 1024 * 1024
 EXECUTORS = {"Pocket AGI", "Claude", "GPT", "Власник"}
 PROJECTS = {"Pocket AGI", "ACOS", "Відео", "Ігри", "Lirnyk", "Sonic Control"}
 PRIORITIES = {"Високий", "Середній", "Низький"}
+STATUSES = {"Нове", "В роботі", "Потрібен власник", "Готово"}
+TEAM = tm.Team(os.path.join(DD, "run"))
+MSG = ms.Messenger(os.path.join(DD, "run", "messenger.sqlite"))
 SAFE_NAME = re.compile(r"^[^/\\\x00]{1,180}$")
-HUB_VERSION = "2.1.0"
+HUB_VERSION = "2.2.0"
 PROTOCOL = 2
 MAX_SKEW = 60                      # с: запит v2, старший (або «молодший») за це, відкидається
 IDEM_PATH = os.path.join(DD, "run", "hub_idempotency.json")
@@ -216,6 +230,25 @@ def prop_text(p):
     return ""
 
 
+_bot = {"id": None, "at": 0.0}
+
+
+def bot_id():
+    """ID інтеграції Штабу в Notion: задачі з іншим автором створено не в додатку."""
+    if _bot["id"] is None and time.time() - _bot["at"] > 600:
+        _bot["at"] = time.time()
+        try:
+            _bot["id"] = ns.call("GET", "/v1/users/me").get("id")
+        except Exception:           # без цього задачі просто не матимуть позначки
+            pass
+    return _bot["id"]
+
+
+def outside(page):
+    author, me = (page.get("created_by") or {}).get("id"), _bot["id"]
+    return bool(author and me and author != me)
+
+
 def task_summary(page):
     props = {k: prop_text(v) for k, v in page.get("properties", {}).items()}
     return {
@@ -229,6 +262,7 @@ def task_summary(page):
         "result": props.get("Результат", ""),
         "created": props.get("Створено", "") or page.get("created_time", ""),
         "code": props.get("ID", ""),
+        "outside": outside(page),
     }
 
 
@@ -253,7 +287,8 @@ ns.call = _call_compat
 
 
 def list_tasks():
-    body = {"page_size": 50, "sorts": [{"timestamp": "created_time", "direction": "descending"}]}
+    bot_id()
+    body = {"page_size": 100, "sorts": [{"timestamp": "created_time", "direction": "descending"}]}
     tries = []
     for ds in dict.fromkeys(x for x in (getattr(ns, "DS", ""), TASKS_DS) if x):
         tries.append((f"/v1/data_sources/{ds}/query", "2025-09-03"))
@@ -315,6 +350,80 @@ def create_task(d):
     }, OLD_API)
     ns.log(f"додаток «Штаб»: нова задача «{title[:60]}» для {executor}")
     return task_summary(page)
+
+
+def edit_task(tid, d):
+    if not re.fullmatch(r"[0-9a-fA-F-]{32,36}", tid):
+        raise ValueError("недопустимий ID")
+    props = {}
+    for key, name, allowed, kind in (("status", "Статус", STATUSES, "status"), ("executor", "Виконавець", EXECUTORS, "select"),
+                                     ("priority", "Пріоритет", PRIORITIES, "select")):
+        v = d.get(key)
+        if v:
+            if v not in allowed:
+                raise ValueError("недопустиме значення поля")
+            props[name] = {kind: {"name": v}}
+    reply = str(d.get("reply") or "").strip()[:4000]
+    if not props and not reply:
+        raise ValueError("нічого змінювати")
+    page = ns.call("GET", f"/v1/pages/{tid}")
+    parent = page.get("parent") or {}
+    ours = {x.replace("-", "") for x in (ns.DB, getattr(ns, "DS", ""), TASKS_DS) if x}
+    if not {str(parent.get(k) or "").replace("-", "") for k in ("database_id", "data_source_id")} & ours:
+        raise ValueError("це не задача Штабу")
+    if reply:
+        old = ns.plain(((page.get("properties") or {}).get("Результат") or {}).get("rich_text"))
+        text = (old + "\n\n" if old else "") + time.strftime("%Y-%m-%d (Власник): ") + reply
+        props["Результат"] = {"rich_text": [{"type": "text", "text": {"content": text[i:i + 1900]}}
+                                            for i in range(0, len(text), 1900)][:100]}
+    page = ns.call("PATCH", f"/v1/pages/{tid}", {"properties": props})
+    ns.log("додаток «Штаб»: змінено задачу (" + ", ".join(props) + ")")
+    return task_summary(page)
+
+
+def wake_pocket():
+    subprocess.Popen([sys.executable, os.path.join(DD, "notion_sync.py"), "social"], cwd=AGI,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def team_state():
+    d = TEAM.load()
+    t = d["talk"]
+    if t and t["status"] in ("active", "closing"):
+        t = dict(t, counts=tm.counts(t, ns.chat_list(80)))
+    else:
+        t = None
+    return {"paused": d["paused"], "talk": t}
+
+
+def talk_start(d):
+    try:
+        limit = int(d.get("limit", 3))
+    except (TypeError, ValueError):
+        raise ValueError("ліміт — від 1 до 5 повідомлень")
+    who = d.get("who")
+    t = TEAM.start(d.get("topic", ""), who if isinstance(who, list) else [], limit)
+    try:
+        ns.chat_post("Власник", "Усім", tm.announcement(t))
+    except Exception:
+        TEAM.finish(t["id"], "stopped")      # у «Розмову» не потрапило — теми немає
+        raise
+    ns.log(f"додаток «Штаб»: нова тема «{t['topic'][:60]}»")
+    if "Pocket AGI" in t["who"]:
+        wake_pocket()
+    return team_state()
+
+
+def talk_end(stop):
+    t = TEAM.active()
+    if not t:
+        raise ValueError("відкритої теми немає")
+    TEAM.finish(t["id"], "stopped" if stop else "closing")
+    if stop:
+        ns.chat_post("Власник", "Усім", f"⛔ Тему «{t['topic'][:120]}» зупинено. Більше на неї не відповідайте.")
+    else:
+        wake_pocket()
+    return team_state()
 
 
 def status():
@@ -437,6 +546,35 @@ class Hub(BaseHTTPRequestHandler):
                 key = (self.headers.get("Idempotency-Key") or d.get("idempotency_key")
                        or d.get("request_id") or "").strip()
                 return self.send_json(200, create_task_once(d, key))
+            if method == "POST" and (path.startswith("/api/tasks/") or path in ("/api/team", "/api/talk")):
+                d = json.loads(self.body(64 * 1024, "запит завеликий") or b"{}")
+                if not isinstance(d, dict):
+                    raise ValueError("очікувався JSON-об'єкт")
+                if path == "/api/talk":
+                    return self.send_json(200, talk_start(d))
+                if path == "/api/team":
+                    if not isinstance(d.get("paused"), bool):
+                        raise ValueError("paused: true або false")
+                    TEAM.pause(d["paused"])
+                    ns.log("додаток «Штаб»: Pocket AGI " + ("на паузі" if d["paused"] else "знову працює"))
+                    return self.send_json(200, team_state())
+                return self.send_json(200, edit_task(path[len("/api/tasks/"):], d))
+            if method == "GET" and path == "/api/msg/rooms":
+                return self.send_json(200, {"rooms": MSG.rooms("Власник")})
+            if method == "GET" and path == "/api/msg":
+                return self.send_json(200, {"messages": MSG.read((q.get("room") or [ms.BOARD])[0], 100, "Власник")})
+            if method == "POST" and path == "/api/msg":
+                d = json.loads(self.body(32 * 1024, "повідомлення завелике") or b"{}")
+                if not isinstance(d, dict):
+                    raise ValueError("очікувався JSON-об'єкт")
+                m = MSG.send("Власник", str(d.get("to", ms.BOARD)), d.get("text", ""))
+                if m["room"] == ms.BOARD or "Pocket AGI" in m["room"]:
+                    wake_pocket()
+                return self.send_json(200, m)
+            if method == "GET" and path == "/api/team":
+                return self.send_json(200, team_state())
+            if method == "POST" and path in ("/api/talk/finish", "/api/talk/stop"):
+                return self.send_json(200, talk_end(path.endswith("stop")))
             if method == "GET" and path == "/api/chat":
                 return self.send_json(200, {"messages": ns.chat_list(80)})
             if method == "POST" and path == "/api/chat":
