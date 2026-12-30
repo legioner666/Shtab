@@ -25,7 +25,18 @@ data class Task(
     val created: String,
     val code: String,
     val body: String = "",
+    /** Створено не в додатку (наприклад, GPT прямо в Notion). */
+    val outside: Boolean = false,
 )
+
+/** Відкрита тема обговорення: хто скільки разів уже висловився. */
+data class Talk(val topic: String, val limit: Int, val closing: Boolean, val counts: List<Pair<String, Int>>)
+
+data class MsgRoom(val room: String, val mine: Boolean, val unread: Int, val last: String, val at: Double)
+
+data class Msg(val id: Long, val author: String, val text: String, val at: Double)
+
+data class TeamState(val paused: Boolean, val talk: Talk?)
 
 data class HubFile(val name: String, val size: Long, val mtime: Long)
 
@@ -100,7 +111,7 @@ class Hub(context: Context) {
         status = o.optString("status"), executor = o.optString("executor"),
         project = o.optString("project"), priority = o.optString("priority"),
         result = o.optString("result"), created = o.optString("created"),
-        code = o.optString("code"), body = o.optString("body"),
+        code = o.optString("code"), body = o.optString("body"), outside = o.optBoolean("outside"),
     )
 
     suspend fun tasks(): List<Task> {
@@ -117,6 +128,53 @@ class Hub(context: Context) {
         if (project != null) o.put("project", project)
         return task(post("/api/tasks", o.toString().toByteArray(Charsets.UTF_8), "application/json"))
     }
+
+    private suspend fun send(path: String, o: JSONObject) = try {
+        post(path, o.toString().toByteArray(Charsets.UTF_8), "application/json")
+    } catch (e: HubException) {
+        throw if (e.message == "невідомий запит") HubException("Онови частину в Termux — вона старіша за додаток") else e
+    }
+
+    suspend fun editTask(id: String, status: String = "", executor: String = "", reply: String = ""): Task =
+        task(send("/api/tasks/$id", JSONObject().put("status", status).put("executor", executor).put("reply", reply)))
+
+    private fun team(o: JSONObject): TeamState {
+        val t = o.optJSONObject("talk")
+        val n = t?.optJSONObject("counts")
+        val who = t?.optJSONArray("who")
+        return TeamState(o.optBoolean("paused"), t?.let {
+            Talk(it.optString("topic"), it.optInt("limit", 3), it.optString("status") == "closing",
+                (0 until (who?.length() ?: 0)).map { i -> who!!.getString(i) to (n?.optInt(who.getString(i)) ?: 0) })
+        })
+    }
+
+    suspend fun team(): TeamState = try { team(get("/api/team")) } catch (e: HubException) {
+        throw if (e.message == "невідомий запит") HubException("Онови частину в Termux — вона старіша за додаток") else e
+    }
+
+    suspend fun pause(on: Boolean) = team(send("/api/team", JSONObject().put("paused", on)))
+
+    suspend fun startTalk(topic: String, who: List<String>, limit: Int) =
+        team(send("/api/talk", JSONObject().put("topic", topic).put("who", JSONArray(who)).put("limit", limit)))
+
+    private fun items(o: JSONObject, key: String): List<JSONObject> {
+        val a = o.optJSONArray(key) ?: JSONArray()
+        return (0 until a.length()).map { a.getJSONObject(it) }
+    }
+
+    suspend fun rooms(): List<MsgRoom> = items(get("/api/msg/rooms"), "rooms").map {
+        val last = it.optJSONObject("last")
+        MsgRoom(it.optString("room"), it.optBoolean("mine"), it.optInt("unread"),
+            last?.let { m -> m.optString("author") + ": " + m.optString("text").replace('\n', ' ') } ?: "", last?.optDouble("at", 0.0) ?: 0.0)
+    }
+
+    suspend fun messages(room: String): List<Msg> =
+        items(get("/api/msg?room=" + URLEncoder.encode(room, "UTF-8")), "messages")
+            .map { Msg(it.optLong("id"), it.optString("author"), it.optString("text"), it.optDouble("at", 0.0)) }
+
+    suspend fun sendMsg(to: String, text: String) { send("/api/msg", JSONObject().put("to", to).put("text", text)) }
+
+    suspend fun endTalk(stop: Boolean) = team(send(if (stop) "/api/talk/stop" else "/api/talk/finish", JSONObject()))
 
     private fun msg(o: JSONObject) = ChatMessage(
         o.optString("id"), o.optString("author"), o.optString("to"), o.optString("text"), o.optString("time"),

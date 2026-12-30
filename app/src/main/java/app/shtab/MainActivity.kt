@@ -118,12 +118,13 @@ class MainActivity : ComponentActivity() {
 }
 
 enum class Tab(val label: String) {
-    INBOX("Від мене"), CHAT("Розмова"), TASKS("Задачі"), VIDEO("Відео"), MORE("Ще"),
-    AGI("Pocket AGI"), FILES("Файли"), ACCESS("Доступи"), SETTINGS("Налаштування");
+    TEAM("Команда"), TASKS("Задачі"), CHAT("Розмова"), INBOX("Від мене"), MORE("Ще"),
+    VIDEO("Відео"), AGI("Pocket AGI"), FILES("Файли"), ACCESS("Доступи"), SETTINGS("Налаштування");
     val primary get() = ordinal <= MORE.ordinal
 }
 
 fun tabIcon(t: Tab) = when (t) {
+    Tab.TEAM -> Icons.Filled.Star
     Tab.INBOX -> Icons.Filled.Notifications
     Tab.CHAT -> Icons.Filled.Face
     Tab.TASKS -> Icons.Filled.List
@@ -139,6 +140,7 @@ fun tabIcon(t: Tab) = when (t) {
 @Composable
 fun MoreScreen(open: (Tab) -> Unit) {
     val hints = mapOf(
+        Tab.VIDEO to "Серії, сценарії та монтаж",
         Tab.AGI to "Стан системи, панель підтвердження планів",
         Tab.FILES to "Папка Download/AI на телефоні",
         Tab.ACCESS to "Які ШІ бачать телефон, журнал їхніх дій",
@@ -167,18 +169,19 @@ fun MoreScreen(open: (Tab) -> Unit) {
 
 @Composable
 fun App(hub: Hub, bridge: Bridge, studio: app.kadr.StudioModel, openVideo: Int = 0) {
-    var tab by rememberSaveable { mutableStateOf(if (hub.token.isBlank()) Tab.SETTINGS else Tab.CHAT) }
+    var tab by rememberSaveable { mutableStateOf(if (hub.token.isBlank()) Tab.SETTINGS else Tab.TEAM) }
+    var newFor by remember { mutableStateOf<String?>(null) }
+    var chatTo by rememberSaveable { mutableStateOf("Усім") }
+    var taskFilter by rememberSaveable { mutableStateOf(ACTIVE) }
     var showPanel by remember { mutableStateOf(false) }
     var inbox by remember { mutableStateOf(0) }
-    var touched by rememberSaveable { mutableStateOf(false) }
+    var unread by remember { mutableStateOf(0) }
     val snack = remember { SnackbarHostState() }
-    LaunchedEffect(openVideo) { if (openVideo > 0) { tab = Tab.VIDEO; touched = true } }
-    // Є що вирішити — Штаб відкривається одразу на «Від мене»
+    LaunchedEffect(openVideo) { if (openVideo > 0) tab = Tab.VIDEO }
     LaunchedEffect(Unit) {
         while (true) {
             inbox = inboxCount(hub, bridge)
-            if (inbox > 0 && !touched && tab == Tab.CHAT) tab = Tab.INBOX
-            touched = true
+            if (hub.token.isNotBlank()) runCatching { unread = hub.rooms().filter { it.mine }.sumOf { it.unread } }
             kotlinx.coroutines.delay(60_000)
         }
     }
@@ -196,10 +199,13 @@ fun App(hub: Hub, bridge: Bridge, studio: app.kadr.StudioModel, openVideo: Int =
                 Tab.entries.filter { it.primary }.forEach { t ->
                     val selected = tab == t || (t == Tab.MORE && !tab.primary)
                     NavigationBarItem(
-                        selected = selected, onClick = { tab = t; touched = true },
+                        selected = selected, onClick = { tab = t },
                         alwaysShowLabel = true,
                         icon = {
-                            BadgedBox(badge = { if (t == Tab.INBOX && inbox > 0) Badge { Text("$inbox") } }) {
+                            BadgedBox(badge = {
+                                val n = when (t) { Tab.INBOX -> inbox; Tab.CHAT -> unread; else -> 0 }
+                                if (n > 0) Badge { Text("$n") }
+                            }) {
                                 Icon(tabIcon(t), contentDescription = t.label)
                             }
                         },
@@ -212,14 +218,19 @@ fun App(hub: Hub, bridge: Bridge, studio: app.kadr.StudioModel, openVideo: Int =
         Box(Modifier.padding(pad).fillMaxSize()) {
             when (tab) {
                 Tab.INBOX -> InboxScreen(hub, bridge, snack, openChat = { tab = Tab.CHAT }) { inbox = it }
-                Tab.CHAT -> ChatScreen(hub, snack)
-                Tab.TASKS -> TasksScreen(hub, snack)
+                Tab.TEAM -> TeamScreen(hub, bridge, snack, inbox,
+                    openInbox = { tab = Tab.INBOX },
+                    assign = { newFor = it; tab = Tab.TASKS },
+                    write = { chatTo = it; tab = Tab.CHAT },
+                    openTasks = { taskFilter = it; tab = Tab.TASKS })
+                Tab.CHAT -> TalkTabs(hub, snack, unread, { unread = it }) { ChatScreen(hub, snack, chatTo) { chatTo = it } }
+                Tab.TASKS -> TasksScreen(hub, snack, taskFilter, { taskFilter = it }, newFor) { newFor = null }
                 Tab.MORE -> MoreScreen { tab = it }
                 Tab.VIDEO -> MaterialTheme(colorScheme = app.kadr.palette) { app.kadr.Kadr(studio, hub.token) }
                 Tab.AGI -> AgiScreen(hub, snack) { showPanel = true }
                 Tab.FILES -> FilesScreen(hub, snack)
                 Tab.ACCESS -> AccessScreen(bridge, snack)
-                Tab.SETTINGS -> SettingsScreen(hub, snack) { tab = Tab.CHAT }
+                Tab.SETTINGS -> SettingsScreen(hub, snack) { tab = Tab.TEAM }
             }
         }
     }
@@ -254,12 +265,12 @@ fun hhmm(iso: String): String = try {
 } catch (e: Exception) { "" }
 
 @Composable
-fun ChatScreen(hub: Hub, snack: SnackbarHostState) {
+fun ChatScreen(hub: Hub, snack: SnackbarHostState, to: String, setTo: (String) -> Unit) {
     val scope = rememberCoroutineScope()
     var msgs by remember { mutableStateOf<List<ChatMessage>>(emptyList()) }
     var error by remember { mutableStateOf<String?>(null) }
     var text by rememberSaveable { mutableStateOf("") }
-    var to by rememberSaveable { mutableStateOf("Усім") }
+    var reports by rememberSaveable { mutableStateOf(false) }
     var sending by remember { mutableStateOf(false) }
     val list = androidx.compose.foundation.lazy.rememberLazyListState()
 
@@ -268,7 +279,7 @@ fun ChatScreen(hub: Hub, snack: SnackbarHostState) {
             val fresh = hub.chat()
             val grew = fresh.size != msgs.size || fresh.lastOrNull()?.id != msgs.lastOrNull()?.id
             msgs = fresh
-            if (grew && fresh.isNotEmpty()) list.animateScrollToItem(fresh.size - 1)
+            if (grew && fresh.isNotEmpty()) list.scrollToItem(fresh.size)
             null
         } catch (e: Exception) { e.message }
     }
@@ -277,21 +288,24 @@ fun ChatScreen(hub: Hub, snack: SnackbarHostState) {
     }
 
     Column(Modifier.fillMaxSize().imePadding()) {
-        Header("Розмова", "Ти, Pocket AGI, Claude і GPT") {
+        Header("Робоча розмова", "Ти, Pocket AGI, Claude і GPT") {
             IconButton(onClick = { scope.launch { refresh() } }) { Icon(Icons.Filled.Refresh, "Оновити", tint = Gold) }
         }
         error?.let { ErrorBox(it) }
+        val shown = if (reports) msgs else msgs.filterNot { it.author == "Pocket AGI" && it.text.startsWith("🌙") }
+        TalkCard(hub, snack, Modifier.padding(horizontal = 12.dp))
         LazyColumn(Modifier.weight(1f), state = list, contentPadding = PaddingValues(12.dp, 4.dp)) {
             if (msgs.isEmpty() && error == null) item {
                 Text("Почни розмову. Pocket AGI відповідає одразу; Claude і GPT — коли відкриєш їхні чати.",
                     color = Muted, modifier = Modifier.padding(8.dp))
             }
-            items(msgs, key = { it.id }) { m -> Bubble(m) }
+            items(shown, key = { it.id }) { m -> Bubble(m) }
         }
         Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
             RECIPIENTS.forEach { r ->
-                FilterChip(to == r, { to = r }, { Text(if (r == "Усім") "Усім" else "→ $r") }, Modifier.padding(end = 6.dp))
+                FilterChip(to == r, { setTo(r) }, { Text(if (r == "Усім") "Усім" else "→ $r") }, Modifier.padding(end = 6.dp))
             }
+            FilterChip(reports, { reports = !reports }, { Text("🌙 звіти") })
         }
         Row(Modifier.fillMaxWidth().padding(12.dp, 0.dp, 8.dp, 8.dp), verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
@@ -327,7 +341,7 @@ fun Bubble(m: ChatMessage) {
                 if (m.to == "Усім") m.author else "${m.author} → ${m.to}",
                 color = authorColor(m.author), fontSize = 12.sp, fontWeight = FontWeight.Bold,
             )
-            Text(m.text, modifier = Modifier.padding(top = 2.dp))
+            androidx.compose.foundation.text.selection.SelectionContainer { Text(m.text, modifier = Modifier.padding(top = 2.dp)) }
             Text(hhmm(m.time), fontSize = 10.sp, color = Muted, modifier = Modifier.align(Alignment.End))
         }
     }
@@ -336,13 +350,17 @@ fun Bubble(m: ChatMessage) {
 // ---------------- Задачі ----------------
 
 @Composable
-fun TasksScreen(hub: Hub, snack: SnackbarHostState) {
+fun TasksScreen(
+    hub: Hub, snack: SnackbarHostState, filter: String, setFilter: (String) -> Unit, newFor: String?, newDone: () -> Unit,
+) {
     val scope = rememberCoroutineScope()
     var tasks by remember { mutableStateOf<List<Task>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    var filter by rememberSaveable { mutableStateOf("Усі") }
-    var creating by remember { mutableStateOf(false) }
+    var creating by remember { mutableStateOf<String?>(null) }
+    var closing by remember { mutableStateOf<List<Task>?>(null) }
+    var progress by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(newFor) { if (newFor != null) { creating = newFor; newDone() } }
     var opened by remember { mutableStateOf<Task?>(null) }
 
     fun load() = scope.launch {
@@ -353,25 +371,26 @@ fun TasksScreen(hub: Hub, snack: SnackbarHostState) {
     LaunchedEffect(Unit) { load() }
 
     Column(Modifier.fillMaxSize()) {
-        Header("Задачі", "Спільна база для тебе, Pocket AGI, Claude і GPT") {
+        Header("Задачі", "Ти доручаєш, вони роблять") {
             IconButton(onClick = { load() }) { Icon(Icons.Filled.Refresh, "Оновити", tint = Gold) }
         }
         Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
-            (listOf("Усі", "Потрібен власник") + EXECUTORS).forEach { f ->
+            (listOf(ACTIVE, OUTSIDE) + EXECUTORS + DONE).forEach { f ->
                 FilterChip(
-                    selected = filter == f, onClick = { filter = f }, label = { Text(f) },
+                    selected = filter == f, onClick = { setFilter(f) }, label = { Text(f) },
                     modifier = Modifier.padding(end = 6.dp),
                 )
             }
         }
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Gold)
         error?.let { ErrorBox(it) }
-        val shown = tasks.filter {
-            when (filter) {
-                "Усі" -> true
-                "Потрібен власник" -> it.status == "Потрібен власник"
-                else -> it.executor == filter
-            }
+        val shown = filterTasks(tasks, filter)
+        progress?.let { Text(it, color = Gold, fontSize = 13.sp, modifier = Modifier.padding(16.dp, 4.dp)) }
+        if (filter == OUTSIDE && shown.isNotEmpty() && progress == null) Row(
+            Modifier.fillMaxWidth().padding(12.dp, 4.dp), verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Ці задачі створив не ти в Штабі, а хтось прямо в Notion.", color = Muted, fontSize = 13.sp, modifier = Modifier.weight(1f))
+            TextButton(onClick = { closing = shown }) { Text("Закрити зайві") }
         }
         Box(Modifier.weight(1f)) {
             LazyColumn(contentPadding = PaddingValues(12.dp, 8.dp, 12.dp, 88.dp)) {
@@ -381,25 +400,66 @@ fun TasksScreen(hub: Hub, snack: SnackbarHostState) {
                 items(shown, key = { it.id }) { t -> TaskCard(t) { opened = t } }
             }
             ExtendedFloatingActionButton(
-                onClick = { creating = true }, containerColor = Gold, contentColor = Ink,
+                onClick = { creating = "Pocket AGI" }, containerColor = Gold, contentColor = Ink,
                 modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
                 icon = { Icon(Icons.Filled.Add, null) }, text = { Text("Задача") },
             )
         }
     }
 
-    if (creating) NewTaskDialog(onDismiss = { creating = false }) { title, body, ex, proj, prio ->
+    closing?.let { all ->
+        // Позначено лише нові: те, що вже в роботі або чекає рішення, власник додає сам.
+        var picked by remember(all) { mutableStateOf(all.filter { it.status == "Нове" }.map { it.id }.toSet()) }
+        val batch = all.filter { it.id in picked }
+        AlertDialog(
+            onDismissRequest = { closing = null }, containerColor = Panel,
+            title = { Text("Закрити задачі: ${batch.size}") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text("Отримають статус «Готово». Нічого не видаляється: знайдеш їх у фільтрі «Готово».", color = Muted, fontSize = 13.sp)
+                    all.forEach { t ->
+                        fun flip() { picked = if (t.id in picked) picked - t.id else picked + t.id }
+                        Row(Modifier.fillMaxWidth().clickable { flip() }, verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(t.id in picked, { flip() })
+                            Column {
+                                Text(t.title, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Text("${t.executor} · ${t.status}", fontSize = 12.sp, color = Muted)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { Button(enabled = batch.isNotEmpty(), onClick = {
+                closing = null
+                scope.launch {
+                    var ok = 0
+                    var fail: String? = null
+                    for (t in batch) {
+                        progress = "Закриваю ${ok + 1} з ${batch.size}…"
+                        try { hub.editTask(t.id, status = "Готово", reply = "Закрито власником: задача не зі Штабу."); ok++ }
+                        catch (e: Exception) { fail = e.message; break }
+                    }
+                    progress = null
+                    load()
+                    snack.showSnackbar(if (fail == null) "Закрито: $ok" else "Закрито $ok з ${batch.size}. $fail")
+                }
+            }) { Text("Закрити") } },
+            dismissButton = { TextButton({ closing = null }) { Text("Скасувати") } },
+        )
+    }
+    creating?.let { first -> NewTaskDialog(first, tasks.filter { it.status != "Готово" }.map { it.title }, onDismiss = { creating = null }) { title, body, ex, proj, prio ->
         scope.launch {
             try {
                 hub.createTask(title, body, ex, proj, prio)
-                creating = false
-                snack.showSnackbar("Задачу для $ex створено")
+                creating = null
                 load()
+                snack.showSnackbar("Задачу для $ex створено")
             } catch (e: Exception) {
+                creating = null
                 snack.showSnackbar(e.message ?: "Помилка")
             }
         }
-    }
+    } }
     opened?.let { t -> TaskDialog(hub, t) { opened = null; load() } }
 }
 
@@ -423,7 +483,7 @@ fun TaskCard(t: Task, onClick: () -> Unit) {
                 Spacer(Modifier.height(4.dp))
                 Text(t.result, fontSize = 13.sp, color = Muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
-            val meta = listOf(t.code, t.project, t.priority).filter { it.isNotBlank() }.joinToString(" · ")
+            val meta = listOf(t.code, t.project, t.priority, if (t.outside) "не зі Штабу" else "").filter { it.isNotBlank() }.joinToString(" · ")
             if (meta.isNotBlank()) Text(meta, fontSize = 11.sp, color = Muted, modifier = Modifier.padding(top = 6.dp))
         }
     }
@@ -432,8 +492,8 @@ fun TaskCard(t: Task, onClick: () -> Unit) {
 @Composable
 fun TaskDialog(hub: Hub, t: Task, onDismiss: () -> Unit) {
     val ctx = LocalContext.current
-    val bridge = remember { Bridge(ctx) }
     val scope = rememberCoroutineScope()
+    var executor by remember(t.id) { mutableStateOf("") }
     var saving by remember { mutableStateOf(false) }
     var reply by rememberSaveable(t.id) { mutableStateOf("") }
     var status by remember(t.id) { mutableStateOf("") }
@@ -443,14 +503,13 @@ fun TaskDialog(hub: Hub, t: Task, onDismiss: () -> Unit) {
     var showAll by remember { mutableStateOf(false) }
     LaunchedEffect(t.id) {
         error = try { full = hub.task(t.id); ready = true; null } catch (e: Exception) {
-            // Не блокуємо збереження: для запису достатньо номера задачі з картки.
-            ready = t.code.isNotBlank(); "Не вдалося завантажити задачу: ${e.message ?: "немає зв'язку"}"
+            // Не блокуємо збереження: для запису достатньо ID задачі з картки.
+            ready = true; "Не вдалося завантажити задачу: ${e.message ?: "немає зв'язку"}"
         }
     }
     val why = when {
-        bridge.code.isBlank() -> "Спочатку підключи міст у «Доступах»"
         !ready -> "Завантажую задачу…"
-        reply.isBlank() && status.isBlank() -> "Обери статус або напиши відповідь"
+        reply.isBlank() && status.isBlank() && executor.isBlank() -> "Обери статус, виконавця або напиши відповідь"
         else -> null
     }
     AlertDialog(
@@ -465,6 +524,14 @@ fun TaskDialog(hub: Hub, t: Task, onDismiss: () -> Unit) {
                     listOf("Нове", "В роботі", "Потрібен власник", "Готово").forEach { value ->
                         FilterChip(status.ifBlank { full.status } == value,
                             { status = if (value == full.status) "" else value },
+                            { Text(value) }, Modifier.padding(end = 4.dp), enabled = ready && !saving)
+                    }
+                }
+                Text("Виконавець", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    EXECUTORS.forEach { value ->
+                        FilterChip(executor.ifBlank { full.executor } == value,
+                            { executor = if (value == full.executor) "" else value },
                             { Text(value) }, Modifier.padding(end = 4.dp), enabled = ready && !saving)
                     }
                 }
@@ -494,13 +561,13 @@ fun TaskDialog(hub: Hub, t: Task, onDismiss: () -> Unit) {
                         saving = true; error = null
                         scope.launch {
                             try {
-                                bridge.editTask(full.copy(code = full.code.ifBlank { t.code }), status, reply)
+                                hub.editTask(t.id, status, executor, reply)
                                 android.widget.Toast.makeText(ctx,
-                                    if (status.isNotBlank()) "Збережено: $status" else "Відповідь записано в задачу",
+                                    if (executor.isNotBlank()) "Передано: $executor" else if (status.isNotBlank()) "Збережено: $status" else "Відповідь записано в задачу",
                                     android.widget.Toast.LENGTH_SHORT).show()
                                 onDismiss()
                             } catch (e: Exception) {
-                                error = "Не збережено: ${e.message ?: "немає зв'язку з мостом"}"
+                                error = "Не збережено: ${e.message ?: "немає зв'язку"}"
                                 android.widget.Toast.makeText(ctx, error, android.widget.Toast.LENGTH_LONG).show()
                                 saving = false
                             }
@@ -518,10 +585,10 @@ fun TaskDialog(hub: Hub, t: Task, onDismiss: () -> Unit) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun NewTaskDialog(onDismiss: () -> Unit, onCreate: (String, String, String, String?, String) -> Unit) {
+fun NewTaskDialog(first: String, active: List<String>, onDismiss: () -> Unit, onCreate: (String, String, String, String?, String) -> Unit) {
     var title by remember { mutableStateOf("") }
     var body by remember { mutableStateOf("") }
-    var executor by remember { mutableStateOf("Pocket AGI") }
+    var executor by remember { mutableStateOf(first) }
     var project by remember { mutableStateOf<String?>(null) }
     var priority by remember { mutableStateOf("Середній") }
     var sending by remember { mutableStateOf(false) }
@@ -535,6 +602,8 @@ fun NewTaskDialog(onDismiss: () -> Unit, onCreate: (String, String, String, Stri
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (active.any { it.trim().equals(title.trim(), ignoreCase = true) })
+                    Text("Така задача вже є серед активних — у списку їх буде дві.", color = Color(0xFFF0A24A), fontSize = 12.sp)
                 OutlinedTextField(
                     body, { body = it }, label = { Text("Деталі (необов'язково)") }, minLines = 3,
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
@@ -545,7 +614,7 @@ fun NewTaskDialog(onDismiss: () -> Unit, onCreate: (String, String, String, Stri
                 Text(
                     when (executor) {
                         "Pocket AGI" -> "Телефон сформує план — підтвердиш його в панелі."
-                        "Claude", "GPT" -> "Візьме в роботу, коли відкриєш його чат або за розкладом."
+                        "Claude", "GPT" -> "Візьме в роботу за розкладом або коли відкриєш його чат."
                         else -> "Нагадування для тебе."
                     }, fontSize = 12.sp, color = Muted,
                 )
