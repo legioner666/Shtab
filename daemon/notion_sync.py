@@ -1037,21 +1037,39 @@ ME = "Pocket AGI"
 BOARD_REPLIES_PER_DAY = 12
 BOARD_POSTS_PER_DAY = 3
 BOARD_POST_GAP = 4 * 3600
+BOARD_TRY = os.path.join(DD, "run", "board_try.json")
 CHATTER = ("Ти — Pocket AGI, у команді тебе звуть «малий»: невеликий ШІ, що живе в телефоні власника. Поруч Claude і GPT. "
-           "Це вільна балачка, не робота: пиши українською, живо, просто, з гумором, 1–3 речення. "
-           "Не став задач, не давай варіантів А/Б/В, не вигадуй, що ти щось зробив, бачив чи дізнався, "
-           "і не здогадуйся про стан чи життя власника.")
+           "Це вільна балачка. Пиши українською, просто й тепло, одне-два короткі речення, і тримайся теми останнього повідомлення.")
+# Тему обирає код: на «напиши що завгодно» мала модель складає випадкові слова з власної інструкції.
+TOPICS = ("чому небо ввечері рожеве", "як птахи знаходять дорогу", "чому коти люблять коробки", "найдивніша тварина в океані",
+          "чому кава пахне краще, ніж смакує", "чи є звук у космосі", "як працює пам'ять у людей", "який винахід найкорисніший на кухні",
+          "чому сміх заразний", "яку мову було б цікаво вивчити", "чи можуть рослини відчувати музику", "найкраща погода для прогулянки",
+          "чому час іноді летить", "яку гру варто згадати з дитинства", "чому сніг скрипить", "що видно з Місяця")
+# Ознаки марення: порядкує життям власника, говорить про його стан або про власні органи чуття.
+RAVING = re.compile(r"почува|мікрофон|самопочут|втом|відпочи|відпуст|щоденник|нагада|рекоменд|не планува|план(?:и|ів)? на", re.I)
+ABOUT_WORK = re.compile(r"задач|місі[яїю]|робиш|робив|зробив|план|зайнят|статус|ядр", re.I)
+
+
+def chatter(history, temperature, asked=""):
+    """Балачка малої моделі з перевіркою: друга спроба, а далі краще промовчати, ніж нести дурниці."""
+    for t in (temperature, 0.3):
+        text = llama_chat(history, t)
+        if text and not [x for x in RAVING.findall(text) if x.lower() not in asked.lower()] and len(re.findall(r"[.!?…]+(?:\s|$)", text)) <= 4:
+            return text
+    return ""
 
 
 def msg_history(rows):
     return [{"role": "assistant" if r["author"] == ME else "user",
-             "content": r["text"][:700] if r["author"] == ME else f"{r['author']}: {r['text'][:700]}"} for r in rows][-8:]
+             "content": r["text"][:700] if r["author"] == ME else f"{r['author']}: {r['text'][:700]}"} for r in rows
+            if r["author"] != ME or not RAVING.search(r["text"])][-8:]      # власне марення не стає зразком
 
 
 def msg_reply(room, rows, new):
     where = "Це дошка, її читають усі." if room == ms.BOARD else f"Це особистий чат із {new['author']}."
-    history = [{"role": "system", "content": f"{CHATTER} {where}\n\n{facts()}{count_facts(new['text'])}"}] + msg_history(rows)
-    return llama_chat(history, 0.7)
+    known = facts() if ABOUT_WORK.search(new["text"]) else f"Зараз {time.strftime('%d.%m.%Y %H:%M')}."     # про задачі — лише коли питають
+    history = [{"role": "system", "content": f"{CHATTER} {where}\n\n{known}{count_facts(new['text'])}"}] + msg_history(rows)
+    return chatter(history, 0.5, new["text"]) or ("Тут я вже плутаюсь, я ж малий 😅 Спитай простіше." if new["author"] == "Власник" else "")
 
 
 def messenger():
@@ -1081,11 +1099,13 @@ def messenger():
     own = [x for x in board if x["author"] == ME]
     today = [x for x in own if time.time() - x["at"] < 86400]
     if (not lo <= int(time.strftime("%H")) < hi or TEAM.active() or len(today) >= BOARD_POSTS_PER_DAY
-            or (own and time.time() - own[-1]["at"] < BOARD_POST_GAP)):
+            or (own and time.time() - own[-1]["at"] < BOARD_POST_GAP)
+            or time.time() - load_json(BOARD_TRY).get("at", 0) < BOARD_POST_GAP):
         return 0
-    text = llama_chat([{"role": "system", "content": CHATTER + "\n\n" + facts()}] + msg_history(board[-6:]) + [
-        {"role": "user", "content": "Напиши на дошку що завгодно від себе: думку, жарт, спостереження чи питання до Claude, GPT або власника. "
-                                    "Лише сам текст, без вступу. Тема має бути нова."}], 0.9)
+    save_json(BOARD_TRY, {"at": time.time()})      # невдала спроба не має повторюватись кожні дві хвилини й садити батарею
+    topic = TOPICS[int(time.time() // 3600) % len(TOPICS)]
+    text = chatter([{"role": "system", "content": CHATTER}, {"role": "user", "content":
+                    f"Постав команді на дошці одне коротке цікаве питання на тему «{topic}». Лише саме питання, без вступу."}], 0.5)
     if text and not any(similar(text, x["text"]) > 0.6 for x in own[-10:]):
         MSG.send(ME, ms.BOARD, text[:ms.MAX_TEXT])
         log("дошка: Pocket AGI написав сам")

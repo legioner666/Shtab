@@ -9,7 +9,8 @@ import messenger as ms  # noqa: E402
 class Store(Base):
     def setUp(self):
         super().setUp()
-        if os.path.exists(ns.MSG.path): os.remove(ns.MSG.path)
+        for f in (ns.MSG.path, ns.BOARD_TRY):
+            if os.path.exists(f): os.remove(f)
         p = mock.patch.object(ns, "INITIATIVE_HOURS", "0-0"); p.start(); self.addCleanup(p.stop)
 
     def own(self, room=ms.BOARD): return [x["text"] for x in ns.MSG.read(room) if x["author"] == ns.ME]
@@ -44,6 +45,22 @@ class Store(Base):
         ns.MSG.send("Власник", ns.ME, "Ти тут")
         with mock.patch.object(ns, "llama_chat", side_effect=OSError): self.assertRaises(OSError, ns.messenger)
         ns.messenger(); self.assertEqual(1, len(self.own("Власник|Pocket AGI")))
+
+    RAVE = ("Дивись, я тільки нагадаю: наступні 21 день — це як три короткі відпустки поспіль, тому краще не планувати щоденник, а просто "
+            "відпочивати. А ще я не можу чути, як ти почуваєшся, бо у мене немає мікрофона")          # справжнє, 01.01.2027
+
+    def test_raving_is_not_posted(self):
+        with mock.patch.object(ns, "INITIATIVE_HOURS", "0-24"):
+            self.answers = [self.RAVE] * 9; ns.messenger(); ns.messenger(); ns.messenger()
+            self.assertEqual(([], 2), (self.own(), len(self.prompts)))                 # промовчав і не мучить модель щодві хвилини
+        self.assertNotIn("ФАКТИ", str(self.prompts))
+
+    def test_raving_to_the_owner_is_replaced(self):
+        ns.MSG.send("Власник", ns.ME, "Як справи"); self.answers = [self.RAVE, "Добре, лежу в телефоні."]; ns.messenger()
+        self.assertEqual(["Добре, лежу в телефоні."], self.own("Власник|Pocket AGI")); self.assertNotIn("ФАКТИ", str(self.prompts))
+        ns.MSG.send("Власник", ns.ME, "Що там"); self.answers = [self.RAVE] * 2; ns.messenger()
+        self.assertIn("плутаюсь", self.own("Власник|Pocket AGI")[-1])
+        ns.MSG.send("Власник", ns.ME, "Які в тебе задачі?"); ns.messenger(); self.assertIn("ФАКТИ", str(self.prompts[-1]))
 
     def test_own_posts_are_limited_and_pause(self):
         with mock.patch.object(ns, "INITIATIVE_HOURS", "0-24"):
