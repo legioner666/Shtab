@@ -415,6 +415,8 @@ def create_task(d):
     }, OLD_API)
     TASKS.drop()
     ns.log(f"додаток «Штаб»: нова задача «{title[:60]}» для {executor}")
+    if executor == "Pocket AGI":
+        wake_pocket("pull")             # береться одразу, а не за чергою раз на 15 хвилин
     return task_summary(page)
 
 
@@ -450,8 +452,8 @@ def write_task(tid, props, reply):
     return ns.call("PATCH", f"/v1/pages/{tid}", {"properties": props})
 
 
-def wake_pocket():
-    subprocess.Popen([sys.executable, os.path.join(DD, "notion_sync.py"), "social"], cwd=AGI,
+def wake_pocket(job="social"):
+    subprocess.Popen([sys.executable, os.path.join(DD, "notion_sync.py"), job], cwd=AGI,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 

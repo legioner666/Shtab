@@ -1,5 +1,8 @@
 package app.shtab
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
@@ -92,6 +95,21 @@ fun splitTask(text: String): Pair<String, String> {
     val cut = first.take(190)
     return cut.substringBeforeLast(' ', cut).trimEnd(',', '.', ' ') + "…" to t
 }
+
+/** Claude і GPT починають роботу лише у своєму чаті: відкриваємо його вже з готовим проханням, щоб нічого не переписувати. */
+fun startInChat(ctx: Context, who: String, code: String, title: String): String? {
+    val pkg = when (who) { "Claude" -> "com.anthropic.claude"; "GPT" -> "com.openai.chatgpt"; else -> return "$who бере задачі сам" }
+    val ask = "Візьми в «Штабі» (конектор Pocket AGI) задачу $code «${title.take(120)}». Виклич shtab_brief, прочитай її через shtab_task і виконай. " +
+        "Результат запиши через shtab_update_task; якщо потрібне моє рішення — постав «Потрібен власник»."
+    val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, ask).setPackage(pkg)
+    if (runCatching { ctx.startActivity(send) }.isSuccess) return null
+    val home = ctx.packageManager.getLaunchIntentForPackage(pkg) ?: return "Додаток $who не знайдено на телефоні"
+    ctx.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("Штаб", ask))
+    ctx.startActivity(home)
+    return "Прохання скопійовано — встав його в чат"
+}
+
+fun hasChat(who: String) = who == "Claude" || who == "GPT"
 
 @Composable
 fun TasksScreen(
@@ -292,6 +310,9 @@ fun TaskScreen(
             }
             Text(listOf(t.project, t.priority, hhmm(t.created), if (t.outside) "не зі Штабу" else "").filter { it.isNotBlank() }.joinToString(" · "),
                 fontSize = 12.sp, color = Muted, modifier = Modifier.padding(top = 2.dp))
+            if (hasChat(t.executor) && (t.status == "Нове" || t.status == "В роботі")) OutlinedButton({
+                startInChat(ctx, t.executor, t.code, t.title)?.let { ui.say(it) }
+            }, Modifier.padding(top = 8.dp)) { Text("Запустити в чаті ${t.executor}") }
             if (full == null && error == null) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp), color = Gold)
             val body = t.body.replace("Створено в додатку «Штаб».", "").trim()
             if (body.isNotBlank()) {
@@ -362,6 +383,7 @@ private fun Label(text: String) = Text(text, color = Gold, fontWeight = FontWeig
 @Composable
 fun NewTaskScreen(live: Live, drafts: Drafts, ui: Ui, first: String, close: () -> Unit) {
     val alive = rememberAlive()
+    val ctx = LocalContext.current
     var text by remember { mutableStateOf(drafts["new.text"]) }
     var executor by remember { mutableStateOf(first.ifBlank { drafts["new.to"].ifBlank { "Pocket AGI" } }) }
     var project by remember { mutableStateOf(drafts["new.project"]) }
@@ -409,15 +431,18 @@ fun NewTaskScreen(live: Live, drafts: Drafts, ui: Ui, first: String, close: () -
             onClick = {
                 sending = true; error = null
                 ui.scope.launch {
+                    var made: Task? = null
                     val why = trouble {
-                        live.hub.createTask(title, body, executor, project.ifBlank { null }, priority, drafts.key(title, body, executor, project, priority))
+                        made = live.hub.createTask(title, body, executor, project.ifBlank { null }, priority, drafts.key(title, body, executor, project, priority))
                     }
                     sending = false
                     if (why == null) {
                         drafts.clear("new.text", "new.project", "new.priority")
                         live.refresh(Live.Part.TASKS)
                         if (alive()) close()
-                        ui.say("Задачу для $executor створено")
+                        if (hasChat(executor)) ui.say("Задачу для $executor створено", "Запустити") {
+                            startInChat(ctx, executor, made?.code.orEmpty(), title)?.let { ui.say(it) }
+                        } else ui.say("Задачу для $executor створено")
                     } else {
                         error = "Не створено. $why Текст лишився, спробуй ще раз."
                         if (!alive()) ui.say(error!!)

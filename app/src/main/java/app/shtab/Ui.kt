@@ -40,7 +40,12 @@ internal val Colors = darkColorScheme(
 
 /** Дії й повідомлення, що мають пережити екран, з якого їх почали (закриття вікна не скасовує збереження). */
 class Ui(val scope: CoroutineScope, val snack: SnackbarHostState) {
-    fun say(text: String) { scope.launch { snack.currentSnackbarData?.dismiss(); snack.showSnackbar(text) } }
+    fun say(text: String, action: String? = null, run: () -> Unit = {}) { scope.launch {
+        snack.currentSnackbarData?.dismiss()
+        val r = snack.showSnackbar(text, action, withDismissAction = action != null,
+            duration = if (action == null) SnackbarDuration.Short else SnackbarDuration.Long)
+        if (r == SnackbarResult.ActionPerformed) run()
+    } }
 }
 
 /** Виконує дію; повертає текст помилки або null. */

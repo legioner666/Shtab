@@ -71,6 +71,9 @@ class BehaviourTest {
         assertNotEquals(a.headers["idempotency-key"], hubSrv.posts("/api/tasks")[2].headers["idempotency-key"])
         assertEquals("", Drafts(ctx)["new.text"])
         rule.onNodeWithText("Що зробити").assertDoesNotExist()
+        rule.onNodeWithText("Запустити").performClick(); settle(2)         // чат Claude відкривається з готовим проханням
+        val chat = shadowOf(ctx as android.app.Application).nextStartedActivity
+        assertEquals("com.anthropic.claude", chat.`package`); assertTrue("AGI-TASK-51" in chat.getStringExtra(Intent.EXTRA_TEXT)!!)
     }
 
     @Test fun answerGoesBackToTheAi() {

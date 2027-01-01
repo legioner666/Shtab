@@ -301,6 +301,8 @@ def v236_outcome(code, out):
 def pull():
     if TEAM.load()["paused"]:      # власник поставив Pocket AGI на паузу в «Команді»
         return 0
+    if core_busy():                # довга місія ще триває: чекаємо, а не витрачаємо спроби задачі
+        return 0
     os.makedirs(os.path.dirname(PULL_LOCK), exist_ok=True)
     lock = open(PULL_LOCK, "w")
     try:

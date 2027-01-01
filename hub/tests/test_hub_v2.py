@@ -34,6 +34,8 @@ class HubV2Test(unittest.TestCase):
     def setUp(self):
         ns.CREATED.clear()
         agi_hub.TASKS.value = agi_hub.CHAT.value = None      # кожен тест — без кешу попереднього
+        self.woken = []
+        agi_hub.wake_pocket = lambda job="social": self.woken.append(job)
         try:
             os.remove(agi_hub.IDEM_PATH)
         except OSError:
@@ -127,6 +129,11 @@ class HubV2Test(unittest.TestCase):
         [t.join() for t in ths]
         self.assertEqual([200] * 5, res)
         self.assertEqual(1, len(ns.CREATED))
+
+    def test_pocket_agi_starts_at_once(self):
+        for who in ("Claude", "Pocket AGI"):
+            self.assertEqual(200, self.v2("POST", "/api/tasks", json.dumps({"title": "x", "executor": who}).encode())[0])
+        self.assertEqual(["pull"], self.woken)
 
     def test_different_keys_create_two_tasks(self):
         body = json.dumps({"title": "T", "executor": "GPT"}).encode()
@@ -240,7 +247,6 @@ class TeamApi(HubV2Test):
             pass
         self.old = (agi_hub.wake_pocket, ns.chat_post, ns.chat_list, ns.call)
         self.posts = []
-        agi_hub.wake_pocket = lambda: None
         ns.chat_post = lambda a, to, t: self.posts.append((a, to, t)) or {"author": a, "to": to, "text": t}
         ns.chat_list = lambda n: []
 

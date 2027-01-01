@@ -129,7 +129,10 @@ class Tasks(unittest.TestCase):
         self.page("t1", "Нове", "2026-12-30 (Claude): дивись сюди"); self.mission(41, "awaiting_review")
         with mock.patch.object(ns, "SUBMIT", "python x.py {file}"), mock.patch.object(ns, "adapter_missing", lambda: None), \
                 mock.patch.object(ns, "run_submit", lambda p: (2, "[MODE] MISSION request=41\n[ANSWER] 41: awaiting_review")):
-            self.assertEqual(0, ns.pull())
+            with mock.patch.object(ns, "core_busy", lambda: True):
+                for _ in range(5): ns.pull()                     # довга місія не робить нову задачу «невдалою»
+            self.assertEqual(("Нове", 0), (self.status("t1"), ns.retries_of("t1")))
+            with mock.patch.object(ns, "core_busy", lambda: False): self.assertEqual(0, ns.pull())
         t = self.text("t1")
         for x in ("дивись сюди", "План місії #41", "1. mul: 168, 3.", "2. sub: результат кроку 1, 18."): self.assertIn(x, t)
         self.assertNotIn("[MODE]", t); self.assertEqual({"41": "t1"}, ns.load_json(ns.LINKS))
