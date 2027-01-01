@@ -33,6 +33,7 @@ class HubV2Test(unittest.TestCase):
 
     def setUp(self):
         ns.CREATED.clear()
+        agi_hub.TASKS.value = agi_hub.CHAT.value = None      # кожен тест — без кешу попереднього
         try:
             os.remove(agi_hub.IDEM_PATH)
         except OSError:

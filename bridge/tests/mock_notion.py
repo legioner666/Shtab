@@ -2,6 +2,7 @@ import json, sys, uuid, itertools
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 DB = {"tasks": [], "chat": []}; seq = itertools.count(1); calls = []
 TASKS, CHAT = "42d8c17e165f81aabbd4fa45d9fa78e1", "4318c17e165f81d49ae1f97cacd7d259"
+SOURCES = {TASKS: "tasks", CHAT: "chat", "42d8c17e-165f-81e8-9c14-000b91d5dea0": "tasks", "4318c17e-165f-81a7-9369-000b75450d30": "chat"}
 def sel(n): return {"type": "select", "select": {"name": n} if n else None}
 def rt(t, kind="rich_text"): return {"type": kind, "id": "p%3A" + kind[0], kind: [{"plain_text": x} for x in ([t] if isinstance(t, str) else t)]}
 CHILDREN = {}   # id сторінки → блоки
@@ -39,6 +40,10 @@ def match(pg, f):
     return True
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
+    def parse_request(self):      # міст ходить на /v1 як частину адреси, хаб — як частину шляху
+        ok = super().parse_request()
+        if ok: self.path = self.path.removeprefix("/v1")
+        return ok
     def send(self, code, obj):
         d = json.dumps(obj).encode(); self.send_response(code); self.send_header("Content-Type","application/json"); self.send_header("Content-Length", str(len(d))); self.end_headers(); self.wfile.write(d)
     def body(self): return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
@@ -46,13 +51,13 @@ class H(BaseHTTPRequestHandler):
         b = self.body(); calls.append((self.path, b))
         if self.headers.get("Authorization") != "Bearer secret_TEST": return self.send(401, {"message": "API token is invalid."})
         if self.path.endswith("/query"):
-            key = "tasks" if TASKS in self.path else "chat"
+            key = SOURCES[self.path.split("/")[2]]
             rows = [p for p in DB[key] if match(p, b.get("filter"))]
             rows.sort(key=lambda p: p["created_time"], reverse=True)
             n = b.get("page_size", 100)
             return self.send(200, {"results": [page(x) for x in rows[:n]], "has_more": len(rows) > n})
         if self.path == "/pages":
-            key = "tasks" if b["parent"]["database_id"] == TASKS else "chat"
+            key = SOURCES[b["parent"]["database_id"]]
             try: props = conv(b["properties"])
             except Bad: return self.send(400, {"message": "body failed validation"})
             n = next(seq); pg = {"id": str(uuid.uuid4()), "url": f"https://notion.so/p{n}", "created_time": f"2026-12-18T11:{n:02d}:00.000Z", "properties": props, "parent": b["parent"]}
