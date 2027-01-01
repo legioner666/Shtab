@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -112,23 +113,48 @@ def answer(url, header, path):
         return ""
 
 
-def restart(pattern, port, wait, check, want):
+def pids(script):
+    """Процеси Python, що виконують саме цей файл. Android може запускати їх через linker64, тож на початок рядка не зважаємо."""
+    out = []
+    for p in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{p}/cmdline", "rb") as f:
+                argv = [os.path.basename(x) for x in f.read().decode("utf-8", "replace").rstrip("\0 ").split("\0")]
+            with open(f"/proc/{p}/comm") as f:
+                comm = f.read()
+        except OSError:
+            continue
+        if argv[-1] == script and int(p) != os.getpid() and any(x.startswith("python") for x in argv[:-1] + [comm]):
+            out.append(int(p))
+    return out
+
+
+def restart(script, port, wait, check, want):
     """Процес зупиняємо, а піднімають його демон (хаб) і start_mcp.sh (міст). None — він і не працював."""
     if not LIVE or not opened(port, 1):
         return None
-    subprocess.run(["pkill", "-f", pattern])
+    old = pids(script)
+    if not old:
+        print(f"⚠️ Порт {port} відповідає, але процесу {script} не знайдено", flush=True)
+        return False
+    for p in old:
+        try:
+            os.kill(p, signal.SIGTERM)
+        except OSError as e:
+            print(f"⚠️ {script}: процес {p} не зупинився ({e})", flush=True)
     end = time.time() + wait
     while time.time() < end:
         time.sleep(2)
         if opened(port, 1) and (not want or check() == want):
             return True
+    print(f"⚠️ {script}: за {wait} с відповідає версія «{check()}», а потрібна «{want}»", flush=True)
     return False
 
 
 def restart_all(hub="", bridge="", with_bridge=True):
-    a = restart(r"^[^ ]*python[^ ]* [^ ]*agi_hub\.py$", 8091, 150, lambda: answer(
+    a = restart("agi_hub.py", 8091, 150, lambda: answer(
         "http://127.0.0.1:8091/api/ping", "X-Hub-Token", full("pocket-agi/daemon/run/hub_token")), hub)
-    b = restart(r"^[^ ]*python[^ ]* [^ ]*pocket_mcp\.py$", 8766, 60, lambda: answer(
+    b = restart("pocket_mcp.py", 8766, 60, lambda: answer(
         "http://127.0.0.1:8766/admin/status", "X-Admin-Token", full(".pocket_mcp_admin")), bridge) if with_bridge else None
     return a, b
 
