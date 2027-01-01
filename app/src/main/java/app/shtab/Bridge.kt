@@ -17,6 +17,7 @@ data class AiAgent(
     val enabled: Boolean,
     val shtab: Boolean,
     val approval: Boolean,
+    val phone: Boolean,
     val read: List<String>,
     val write: List<String>,
     val expires: String,
@@ -34,7 +35,9 @@ data class OwnerAsk(
 
 data class InboxCounts(val open: Int, val snoozed: Int, val resolved: Int, val approvals: Int)
 
-data class BridgeStatus(val version: String, val publicUrl: String, val fixedUrl: Boolean, val notionKey: Boolean)
+data class BridgeStatus(
+    val version: String, val publicUrl: String, val fixedUrl: Boolean, val notionKey: Boolean, val phoneReady: Boolean,
+)
 
 /**
  * Клієнт адмін-порту моста pocket_mcp.py (127.0.0.1:8766). Цей порт не виходить у тунель:
@@ -83,20 +86,13 @@ class Bridge(context: Context) {
             }
         }
 
-    suspend fun editTask(task: Task, status: String, reply: String) {
-        val body = JSONObject().put("code", task.code.ifBlank { task.id })
-            .put("status", status).put("reply", reply)
-        if (task.id.replace("-", "").matches(Regex("[a-fA-F0-9]{32}"))) body.put("page", task.id)
-        if (!call("/admin/task", "POST", body).getBoolean("saved")) throw HubException("Не збережено")
-    }
-
     private fun list(a: JSONArray?): List<String> =
         if (a == null) emptyList() else (0 until a.length()).map { a.optString(it) }
 
     private fun agent(o: JSONObject) = AiAgent(
         expires = o.optString("expires"),
         name = o.optString("name"), author = o.optString("author"),
-        approval = o.optBoolean("approval"),
+        approval = o.optBoolean("approval"), phone = o.optBoolean("phone"),
         enabled = o.optBoolean("enabled", true), shtab = o.optBoolean("shtab", false),
         read = list(o.optJSONArray("read")), write = list(o.optJSONArray("write")), url = o.optString("url"),
     )
@@ -105,7 +101,7 @@ class Bridge(context: Context) {
         val o = call("/admin/status")
         return BridgeStatus(
             o.optString("version"), o.optString("public_url"),
-            o.optBoolean("public_url_fixed"), o.optBoolean("notion_key"),
+            o.optBoolean("public_url_fixed"), o.optBoolean("notion_key"), o.optBoolean("phone_ready"),
         )
     }
 
@@ -153,8 +149,6 @@ class Bridge(context: Context) {
             InboxCounts(c.optInt("open"), c.optInt("snoozed"), c.optInt("resolved"), c.optInt("approvals"))
     }
 
-    suspend fun openAskIds(): List<String> = inbox().first.filter { it.status == "open" }.map { it.id }
-
     suspend fun answerAsk(id: String, answer: String) {
         call("/admin/asks/${enc(id)}/answer", "POST", JSONObject().put("answer", answer))
     }
@@ -189,11 +183,6 @@ class Bridge(context: Context) {
     suspend fun panic(): Int = call("/admin/panic", "POST", JSONObject()).getInt("disabled")
 
     suspend fun log(): List<String> = list(call("/admin/log").optJSONArray("lines"))
-
-    suspend fun pendingIds(): List<String> {
-        val arr = call("/admin/approvals").getJSONArray("pending")
-        return (0 until arr.length()).map { arr.getJSONObject(it).getString("id") }
-    }
 
     suspend fun setPublicUrl(url: String): String =
         call("/admin/public_url", "POST", JSONObject().put("url", url)).optString("public_url")

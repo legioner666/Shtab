@@ -4,15 +4,19 @@ on:
   pull_request:
   workflow_dispatch:
 jobs:
-  bridge-tests:
+  bridge-tests:        # міст, хаб, демон: те, що працює на телефоні в Termux
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - run: python bridge/tests/test_bridge.py
+      - run: python bridge/tests/test_safety.py
+      - run: python bridge/tests/test_phone.py
       - run: pip install "mcp>=1.30,<2" && python bridge/tests/test_connector.py && python bridge/tests/test_oauth.py
       - run: cd hub && python -m unittest discover -s tests
+      - run: cd daemon && python -m unittest discover -s tests
+      - run: cd tools && python -m unittest discover -s tests
   build:
     runs-on: ubuntu-latest
     steps:
@@ -21,6 +25,29 @@ jobs:
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "8.14.3" }
+      # Maven Central часто відповідає 429: беремо з дзеркала, звіряємо суму й тримаємо в кеші
+      - uses: actions/cache@v4
+        with: { path: ~/robolectric, key: robolectric-34-35 }
+      - name: Середовище Android для тестів екранів
+        run: |
+          mkdir -p ~/robolectric && cd ~/robolectric
+          cat > sums <<'SUMS'
+          3fdac2d463f431c6b8d83b9d0ca739e795de75fffedee648c6761bd4bd864701  android-all-instrumented-14-robolectric-10818077-i7.jar
+          33c2d7cc4186d4605269d5d411fa1818972c5b30a9f70bfbbd3d430b076af52f  android-all-instrumented-15-robolectric-12650502-i7.jar
+          SUMS
+          while read -r sum f; do
+            v=${f#android-all-instrumented-}; v=${v%.jar}
+            for host in https://maven-central.storage-download.googleapis.com/maven2 https://repo1.maven.org/maven2; do
+              echo "$sum  $f" | sha256sum -c --status 2>/dev/null && break
+              curl -fsSL --retry 5 --retry-delay 10 -o "$f" "$host/org/robolectric/android-all-instrumented/$v/$f" || true
+            done
+          done < sums
+          sha256sum -c sums
+          echo "ROBOLECTRIC_DIR=$HOME/robolectric" >> "$GITHUB_ENV"
+      - run: gradle testDebugUnitTest --no-daemon
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: screens, path: app/build/shots, if-no-files-found: ignore }
       - run: gradle assembleDebug --no-daemon
       - run: sha256sum app/build/outputs/apk/debug/app-debug.apk
       - uses: actions/upload-artifact@v4

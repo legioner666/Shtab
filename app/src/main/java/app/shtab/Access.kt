@@ -63,7 +63,6 @@ fun AccessScreen(bridge: Bridge, snack: SnackbarHostState) {
     var adding by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<AiAgent?>(null) }
     var confirm by remember { mutableStateOf<Confirm?>(null) }
-    var approvals by remember { mutableStateOf(false) }
     var showLog by remember { mutableStateOf(false) }
     var editUrl by remember { mutableStateOf(false) }
 
@@ -85,11 +84,19 @@ fun AccessScreen(bridge: Bridge, snack: SnackbarHostState) {
             IconButton(onClick = { load() }) { Icon(Icons.Filled.Refresh, "Оновити", tint = Gold) }
         }
         var stopping by remember { mutableStateOf(false) }
+        var panic by remember { mutableStateOf(false) }
         Button(
             enabled = !stopping,
             modifier = Modifier.fillMaxWidth().padding(12.dp, 6.dp).heightIn(min = 56.dp),
             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB91C1C), contentColor = Color.White),
-            onClick = {
+            onClick = { panic = true },
+        ) { Text(if (stopping) "Вимикаю…" else "Вимкнути всіх", fontWeight = FontWeight.Bold) }
+        if (panic) AlertDialog(
+            onDismissRequest = { panic = false }, containerColor = Panel,
+            title = { Text("Вимкнути всіх ШІ?") }, text = { Text(OFF_WARNING) },
+            dismissButton = { TextButton({ panic = false }) { Text("Скасувати") } },
+            confirmButton = { Button({
+                panic = false
                 stopping = true
                 scope.launch {
                     val message = try {
@@ -104,8 +111,8 @@ fun AccessScreen(bridge: Bridge, snack: SnackbarHostState) {
                     }
                     snack.showSnackbar(message)
                 }
-            },
-        ) { Text(if (stopping) "Вимикаю…" else "Вимкнути всіх", fontWeight = FontWeight.Bold) }
+            }, colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB91C1C), contentColor = Color.White)) { Text("Вимкнути") } },
+        )
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Gold)
         error?.let {
             ErrorBox(it)
@@ -130,9 +137,6 @@ fun AccessScreen(bridge: Bridge, snack: SnackbarHostState) {
                                     fontSize = 12.sp, color = Warn, modifier = Modifier.padding(top = 4.dp),
                                 )
                                 Row {
-                                    TextButton(onClick = { approvals = true }) { Text("Підтвердження") }
-                                }
-                                Row {
                                     TextButton(onClick = { showLog = true }) { Text("Журнал дій") }
                                     TextButton(onClick = { editUrl = true }) { Text("Постійна адреса") }
                                 }
@@ -146,7 +150,21 @@ fun AccessScreen(bridge: Bridge, snack: SnackbarHostState) {
                 items(agents, key = { it.name }) { a ->
                     AgentCard(
                         a,
-                        onEnabled = { on -> act(if (on) "${a.name}: доступ увімкнено" else "${a.name}: доступ вимкнено — посилання не працює") { bridge.setEnabled(a.name, on) } },
+                        phoneReady = status?.phoneReady == true,
+                        onEnabled = { on ->
+                            if (on) act("${a.name}: доступ увімкнено") { bridge.setEnabled(a.name, true) }
+                            else confirm = Confirm("Вимкнути ${a.name}? $OFF_WARNING") {
+                                bridge.setEnabled(a.name, false); snack.showSnackbar("${a.name}: доступ вимкнено")
+                            }
+                        },
+                        onPhone = { on ->
+                            if (!on) act("${a.name} більше не бачить екран") { bridge.update(a.name, org.json.JSONObject().put("phone", false)) }
+                            else confirm = Confirm("Дозволити ${a.name} просити доступ до екрана? Він побачить лише той додаток, який ти схвалиш, " +
+                                "не довше 30 хвилин; знімки підуть на сервери його компанії. Кожна дія — окремий «Дозволити». " +
+                                "Банки, паролі, магазин, налаштування й сам «Штаб» закриті завжди.") {
+                                bridge.update(a.name, org.json.JSONObject().put("phone", true)); snack.showSnackbar("Екран для ${a.name} увімкнено")
+                            }
+                        },
                         onShtab = { on -> act(if (on) "${a.name} бачить задачі й «Розмову»" else "${a.name} більше не бачить Штаб") { bridge.setShtab(a.name, on) } },
                         onCopy = {
                             clip.setText(AnnotatedString(a.url))
@@ -176,7 +194,7 @@ fun AccessScreen(bridge: Bridge, snack: SnackbarHostState) {
             ExtendedFloatingActionButton(
                 onClick = { adding = true }, containerColor = Gold, contentColor = Ink,
                 modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
-                icon = { Icon(Icons.Filled.Add, null) }, text = { Text("ШІ") },
+                icon = { Icon(Icons.Filled.Add, "Додати ШІ") }, text = { Text("ШІ") },
             )
         }
     }
@@ -214,7 +232,6 @@ fun AccessScreen(bridge: Bridge, snack: SnackbarHostState) {
             dismissButton = { TextButton(onClick = { confirm = null }) { Text("Скасувати") } },
         )
     }
-    if (approvals) ApprovalDialog(bridge) { approvals = false }
     if (showLog) LogDialog(bridge) { showLog = false }
     if (editUrl) PublicUrlDialog(status?.takeIf { it.fixedUrl }?.publicUrl ?: "", onDismiss = { editUrl = false }) { url ->
         editUrl = false
@@ -225,7 +242,9 @@ fun AccessScreen(bridge: Bridge, snack: SnackbarHostState) {
 @Composable
 private fun AgentCard(
     a: AiAgent,
+    phoneReady: Boolean,
     onEnabled: (Boolean) -> Unit,
+    onPhone: (Boolean) -> Unit,
     onShtab: (Boolean) -> Unit,
     onCopy: () -> Unit,
     onApproval: (Boolean) -> Unit,
@@ -266,6 +285,10 @@ private fun AgentCard(
                 Text("Підтверджувати перезапис, переміщення, кошик і нові задачі",
                     fontSize = 13.sp, modifier = Modifier.weight(1f))
                 Switch(a.approval, onApproval)
+            }
+            if (phoneReady || a.phone) Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Екран телефона: дивитись і діяти лише з твого дозволу", fontSize = 13.sp, modifier = Modifier.weight(1f))
+                Switch(a.phone, onPhone, colors = SwitchDefaults.colors(checkedTrackColor = Gold, checkedThumbColor = Ink))
             }
             Row(Modifier.horizontalScroll(rememberScrollState())) {
                 TextButton(onClick = onCopy, enabled = a.url.isNotBlank()) { Text("Копіювати посилання") }
@@ -380,53 +403,6 @@ private fun FoldersDialog(a: AiAgent, onDismiss: () -> Unit, onSave: (List<Strin
             ) { Text("Зберегти") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Скасувати") } },
-    )
-}
-
-@Composable
-private fun ApprovalDialog(bridge: Bridge, close: () -> Unit) {
-    var rows by remember { mutableStateOf<List<org.json.JSONObject>>(emptyList()) }
-    var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    val scope = rememberCoroutineScope()
-    fun reload(id: String? = null, yes: Boolean = false) {
-        if (busy) return
-        busy = true
-        scope.launch {
-            error = null
-            try {
-                if (id != null) bridge.decide(id, yes)
-                rows = bridge.approvals()
-            } catch (e: Exception) {
-                rows = emptyList()
-                error = e.message ?: "Не вдалося отримати відповідь"
-            } finally { busy = false }
-        }
-    }
-    LaunchedEffect(Unit) { reload() }
-    AlertDialog(
-        onDismissRequest = close, title = { Text("Підтвердження") },
-        text = {
-            Column {
-                if (busy) LinearProgressIndicator()
-                error?.let { Text(it, color = Warn) }
-                if (!busy && error == null && rows.isEmpty()) Text("Запитів немає")
-                LazyColumn(Modifier.heightIn(max = 440.dp)) {
-                    items(rows, key = { it.getString("id") }) { row ->
-                        val id = row.getString("id")
-                        Text(row.getString("agent") + " · " + row.getString("tool"), color = Gold)
-                        Text(row.getString("root"), fontSize = 12.sp)
-                        Text(approvalArgs(row.getJSONObject("arguments")), fontSize = 13.sp)
-                        Row {
-                            TextButton({ reload(id, false) }, enabled = !busy) { Text("Відхилити") }
-                            Button({ reload(id, true) }, enabled = !busy) { Text("Схвалити") }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = { TextButton(close) { Text("Закрити") } },
-        dismissButton = { TextButton({ reload() }, enabled = !busy) { Text("Оновити") } },
     )
 }
 

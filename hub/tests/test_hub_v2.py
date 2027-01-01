@@ -5,6 +5,7 @@ from http.server import ThreadingHTTPServer
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)                       # заглушка notion_sync
 sys.path.insert(1, os.path.dirname(HERE))      # agi_hub.py
+sys.path.insert(2, os.path.join(os.path.dirname(os.path.dirname(HERE)), "daemon"))  # team.py
 import notion_sync as ns  # noqa: E402
 import agi_hub  # noqa: E402
 
@@ -32,6 +33,9 @@ class HubV2Test(unittest.TestCase):
 
     def setUp(self):
         ns.CREATED.clear()
+        agi_hub.TASKS.value = agi_hub.CHAT.value = None      # кожен тест — без кешу попереднього
+        self.woken = []
+        agi_hub.wake_pocket = lambda job="social": self.woken.append(job)
         try:
             os.remove(agi_hub.IDEM_PATH)
         except OSError:
@@ -125,6 +129,27 @@ class HubV2Test(unittest.TestCase):
         [t.join() for t in ths]
         self.assertEqual([200] * 5, res)
         self.assertEqual(1, len(ns.CREATED))
+
+    def test_pocket_agi_starts_at_once(self):
+        for who in ("Claude", "Pocket AGI"):
+            self.assertEqual(200, self.v2("POST", "/api/tasks", json.dumps({"title": "x", "executor": who}).encode())[0])
+        self.assertEqual(["pull"], self.woken)
+
+    def test_answer_read_before_a_change_is_not_kept(self):
+        n = []
+        def fetch():
+            n.append(1)
+            if len(n) == 1:
+                c.drop()                    # власник змінив задачу, поки йшла стара відповідь
+            return len(n)
+        c = agi_hub.Cache(fetch, 99)
+        self.assertEqual([1, 2, 2], [c.get()[0] for _ in range(3)])
+
+    def test_long_task_for_pocket_agi_is_refused(self):
+        b = {"title": "Довга", "body": "я" * 4000}
+        for who, code in (("Pocket AGI", 400), ("Claude", 200)):
+            st, d, _ = self.v2("POST", "/api/tasks", json.dumps({**b, "executor": who}).encode())
+            self.assertEqual(code, st, d)
 
     def test_different_keys_create_two_tasks(self):
         body = json.dumps({"title": "T", "executor": "GPT"}).encode()
@@ -222,6 +247,82 @@ class HubV2Test(unittest.TestCase):
         self.assertEqual(200, st, d)
         with open(os.path.join(ns.DD, "AI", d["name"]), "rb") as f:
             self.assertEqual(data, f.read())
+
+
+class TeamApi(HubV2Test):
+    """Команда: пауза, тема, зміна задачі."""
+    def j(self, path, d=None):
+        b = json.dumps(d if d is not None else {}).encode()
+        return self.v2("POST", path, b)[:2]
+
+    def setUp(self):
+        super().setUp()
+        try:
+            os.remove(agi_hub.TEAM.path)
+        except OSError:
+            pass
+        self.old = (agi_hub.wake_pocket, ns.chat_post, ns.chat_list, ns.call)
+        self.posts = []
+        ns.chat_post = lambda a, to, t: self.posts.append((a, to, t)) or {"author": a, "to": to, "text": t}
+        ns.chat_list = lambda n: []
+
+    def tearDown(self):
+        agi_hub.wake_pocket, ns.chat_post, ns.chat_list, ns.call = self.old
+
+    def test_pause(self):
+        self.assertEqual((200, True), (lambda r: (r[0], r[1]["paused"]))(self.j("/api/team", {"paused": True})))
+        self.assertEqual(400, self.j("/api/team", {"paused": "yes"})[0])
+
+    def test_talk(self):
+        st, d = self.j("/api/talk", {"topic": "Канал", "who": ["Pocket AGI", "Claude"], "limit": 2})
+        self.assertEqual((200, {"Pocket AGI": 0, "Claude": 0}), (st, d["talk"]["counts"]))
+        self.assertTrue(self.posts[0][2].startswith("🧵 Тема: Канал"))
+        self.assertEqual(400, self.j("/api/talk", {"topic": "Ще", "who": ["GPT"]})[0])
+        self.assertEqual((200, None), (lambda r: (r[0], r[1]["talk"]))(self.j("/api/talk/stop")))
+        self.assertEqual(400, self.j("/api/talk/stop")[0])
+
+    def test_talk_not_opened_if_chat_failed(self):
+        def fail(*a):
+            raise ns.ApiError(500, "x")
+        ns.chat_post = fail
+        self.assertEqual(502, self.j("/api/talk", {"topic": "Канал", "who": ["Claude"]})[0])
+        self.assertIsNone(agi_hub.TEAM.active())
+
+    def test_messenger(self):
+        if os.path.exists(agi_hub.MSG.path):
+            os.remove(agi_hub.MSG.path)
+        self.assertEqual(200, self.j("/api/msg", {"to": "Claude", "text": "Привіт"})[0])
+        self.assertEqual(400, self.j("/api/msg", {"to": "Хтось", "text": "Привіт"})[0])
+        agi_hub.MSG.send("GPT", "Дошка", "йо")
+        h = {"X-Hub-Token": TOKEN}
+        self.assertEqual(1, self.req("GET", "/api/msg/rooms", headers=h)[1]["rooms"][0]["unread"])
+        import urllib.parse
+        self.assertEqual("йо", self.req("GET", "/api/msg?room=" + urllib.parse.quote("Дошка"), headers=h)[1]["messages"][0]["text"])
+        self.assertEqual(0, self.req("GET", "/api/msg/rooms", headers=h)[1]["rooms"][0]["unread"])
+
+    def test_edit_task(self):
+        seen = []
+        def call(method, path, body=None, version=None):
+            seen.append((method, body))
+            page = {"id": "a" * 32, "created_by": {"id": "gpt"}, "parent": {"database_id": agi_hub.TASKS_DS if path.endswith("a" * 32) else "x"},
+                    "properties": {"Результат": {"type": "rich_text", "rich_text": [{"text": {"content": "було"}}]}}}
+            return page
+        ns.call = call
+        agi_hub._bot["id"] = "me"
+        st, d = self.j("/api/tasks/" + "a" * 32, {"status": "Готово", "executor": "GPT", "reply": "досить"})
+        self.assertEqual((200, True), (st, d["outside"]))
+        p = seen[-1][1]["properties"]
+        self.assertEqual("GPT", p["Виконавець"]["select"]["name"])
+        self.assertIn("(Власник): досить", p["Результат"]["rich_text"][0]["text"]["content"])
+        self.assertTrue(p["Результат"]["rich_text"][0]["text"]["content"].startswith("було"))
+        self.assertEqual(400, self.j("/api/tasks/" + "b" * 32, {"status": "Готово"})[0])   # чужа сторінка
+        self.assertEqual(400, self.j("/api/tasks/" + "a" * 32, {"status": "Видалено"})[0])
+        agi_hub._bot["id"] = None
+
+
+for _n in dir(HubV2Test):          # успадковуємо лише допоміжні методи, а не самі тести
+    if _n.startswith("test_") and _n not in TeamApi.__dict__:
+        setattr(TeamApi, _n, None)
 
 
 if __name__ == "__main__":

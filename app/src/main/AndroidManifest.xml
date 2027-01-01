@@ -2,6 +2,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Щоб відкрити чат Claude чи GPT з готовим проханням -->
+    <queries>
+        <package android:name="com.anthropic.claude" />
+        <package android:name="com.openai.chatgpt" />
+    </queries>
     <application
         android:name="app.kadr.KadrApp"
         android:label="Штаб"
@@ -20,6 +25,9 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Відкритий навмисно: Termux каже «є нове», а додаток сам перевіряє. Даних не приймає. -->
+        <receiver android:name=".PokeReceiver" android:exported="true" />
+        <receiver android:name=".AnswerReceiver" android:exported="false" />
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="app.shtab.files"

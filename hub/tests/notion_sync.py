@@ -5,6 +5,7 @@ import tempfile
 AGI = DD = tempfile.mkdtemp(prefix="hubtest_")
 TOKEN_FILE = os.path.join(DD, "notion_token")
 DS, DB = "", ""
+MAX_CHARS = 4000
 CHAT_DB = CHAT_DS = ""
 HINTS = {}
 CREATED = []
