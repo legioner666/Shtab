@@ -38,6 +38,7 @@ object Alerts {
     const val TASK = "app.shtab.TASK"
     const val WORK = "owner"
     private const val NOW = "owner-now"
+    private const val SOON = "owner-soon"
 
     /** Окремі категорії: «Готові задачі» можна заглушити, не втративши «Рішень». */
     enum class Kind(val id: String, val label: String, val importance: Int) {
@@ -53,11 +54,13 @@ object Alerts {
         )
     }
 
-    /** Перевірити зараз: Termux сказав, що є нове. */
-    fun checkNow(context: Context) {
+    /** Перевірити зараз: Termux сказав, що є нове. [soon] — щойно вже перевіряли, тож ще раз за кілька секунд. */
+    fun checkNow(context: Context, soon: Boolean) {
         val work = OneTimeWorkRequestBuilder<OwnerAlerts>()
-        if (Build.VERSION.SDK_INT >= 31) work.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-        WorkManager.getInstance(context).enqueueUniqueWork(NOW, ExistingWorkPolicy.APPEND_OR_REPLACE, work.build())
+        if (soon) work.setInitialDelay(5, TimeUnit.SECONDS)
+        else if (Build.VERSION.SDK_INT >= 31) work.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            if (soon) SOON else NOW, if (soon) ExistingWorkPolicy.KEEP else ExistingWorkPolicy.APPEND_OR_REPLACE, work.build())
     }
 
     fun channels(context: Context): NotificationManager? {
@@ -67,7 +70,7 @@ object Alerts {
         return m
     }
 
-    fun post(context: Context, m: NotificationManager, kind: Kind, a: Alert) {
+    fun post(context: Context, m: NotificationManager, kind: Kind, a: Alert, gone: Long = 0) {
         val open = PendingIntent.getActivity(
             context, a.key.hashCode(),
             Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -76,7 +79,7 @@ object Alerts {
         )
         val n = Notification.Builder(context, kind.id).setSmallIcon(R.drawable.ic_done)
             .setContentTitle(a.title).setContentText(a.text).setStyle(Notification.BigTextStyle().bigText(a.text))
-            .setVisibility(Notification.VISIBILITY_PRIVATE).setContentIntent(open).setAutoCancel(true)
+            .setVisibility(Notification.VISIBILITY_PRIVATE).setContentIntent(open).setAutoCancel(true).setTimeoutAfter(gone)
         a.answers.forEachIndexed { i, answer ->
             val tap = PendingIntent.getBroadcast(
                 context, (a.key + i).hashCode(),
@@ -95,9 +98,9 @@ object Alerts {
 class PokeReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val now = SystemClock.elapsedRealtime()
-        if (now - last < 3000 && last > 0) return   // чужий додаток не змусить перевіряти безперервно
-        last = now
-        Alerts.checkNow(context.applicationContext)
+        val soon = last > 0 && now - last < 5000    // частий сигнал (чи чужий додаток) не змусить перевіряти безперервно
+        if (!soon) last = now
+        Alerts.checkNow(context.applicationContext, soon)
     }
     private companion object { @Volatile var last = 0L }
 }
@@ -114,7 +117,8 @@ class AnswerReceiver : BroadcastReceiver() {
                 val why = trouble { Bridge(context).answerAsk(ask, answer) }
                 val m = Alerts.channels(context) ?: return@launch
                 m.cancel(Alerts.Kind.DECISION.id, key.hashCode())
-                if (why != null) Alerts.post(context, m, Alerts.Kind.DECISION,
+                if (why == null) Alerts.post(context, m, Alerts.Kind.RESULT, Alert("$key+", "Відповідь передано", "«$answer»", Tab.INBOX), 4000)
+                else Alerts.post(context, m, Alerts.Kind.DECISION,
                     Alert("$key!", "Відповідь не передано", "«$answer»: $why Відкрий «Від мене» і спробуй там.", Tab.INBOX))
             } finally { pending.finish() }
         }
@@ -145,7 +149,7 @@ class OwnerAlerts(context: Context, params: WorkerParameters) : CoroutineWorker(
         val hub = Hub(ctx)
         if (hub.token.isNotBlank()) {
             var tasks: List<Task>? = null
-            trouble { tasks = hub.tasks() }
+            trouble { tasks = hub.tasks(hub.tasksJson(fresh = true)) }
             tasks?.let { all ->
                 check(Alerts.Kind.DECISION, "tasks") { all.filter { it.status == NEEDS_OWNER }.map {
                     Alert(it.id, "Потрібен ти: ${it.title}", journal(it.result).lastOrNull()?.text?.take(300) ?: "Відкрий задачу", Tab.INBOX, it.id)
@@ -158,7 +162,7 @@ class OwnerAlerts(context: Context, params: WorkerParameters) : CoroutineWorker(
             check(Alerts.Kind.DECISION, "plans") { hub.plans().map {
                 Alert("plan-${it.id}", "План Pocket AGI чекає рішення", it.goal.take(200) + it.steps.joinToString("") { s -> "\n$s" }.take(300), Tab.INBOX)
             } }
-            check(Alerts.Kind.MESSAGE, "chat") { hub.chat().filter { it.to == "Власник" && !it.text.startsWith("📝") }.map {
+            check(Alerts.Kind.MESSAGE, "chat") { hub.chat(hub.chatJson(fresh = true)).filter { it.to == "Власник" && !it.text.startsWith("📝") }.map {
                 Alert(it.id, it.author, it.text.take(300), Tab.CHAT)
             } }
             check(Alerts.Kind.MESSAGE, "rooms") { hub.rooms().filter { it.mine && it.room != BOARD && it.unread > 0 }.map {

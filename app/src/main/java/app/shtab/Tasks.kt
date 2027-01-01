@@ -111,7 +111,7 @@ fun TasksScreen(
             IconButton(onClick = { live.refresh(Live.Part.TASKS) }) { Icon(Icons.Filled.Refresh, "Оновити", tint = Gold) }
         }
         search?.let { q ->
-            OutlinedTextField(q, { search = it }, placeholder = { Text("Назва, номер або текст результату") }, singleLine = true,
+            OutlinedTextField(q, { search = it }, placeholder = { Text("Назва, номер або останній запис") }, singleLine = true,
                 modifier = Modifier.fillMaxWidth().padding(12.dp, 0.dp, 12.dp, 6.dp))
         }
         if (search.isNullOrBlank()) Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {

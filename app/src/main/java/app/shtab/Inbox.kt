@@ -175,7 +175,8 @@ fun InboxScreen(live: Live, ui: Ui, openChat: () -> Unit, openPanel: () -> Unit,
     }
 
     replying?.let { a ->
-        val drafts = Drafts(androidx.compose.ui.platform.LocalContext.current)
+        val ctx = androidx.compose.ui.platform.LocalContext.current
+        val drafts = remember { Drafts(ctx) }
         var text by remember(a.id) { mutableStateOf(drafts["ask.${a.id}"]) }
         var sending by remember(a.id) { mutableStateOf(false) }
         var error by remember(a.id) { mutableStateOf<String?>(null) }

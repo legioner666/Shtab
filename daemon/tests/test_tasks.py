@@ -88,6 +88,20 @@ class Tasks(unittest.TestCase):
         ns.events()
         self.assertEqual(1, len(self.said)); self.assertEqual(1, self.text("p1").count("486"))
 
+    def test_bad_event_does_not_block_the_rest(self):
+        self.begin(); self.mission(35, "done", answer="друга"); said = []
+        def say(t):
+            if "#34" in t: raise ns.ApiError(400, "validation")
+            said.append(t)
+        with mock.patch.object(ns, "say", say): ns.events(); ns.events()
+        self.assertEqual(1, len(said)); self.assertIn("друга", said[0])
+
+    def test_app_is_poked_only_for_the_owner(self):
+        pokes = []
+        with mock.patch.object(ns, "poke", lambda: pokes.append(1)):
+            ns.chat_post("Pocket AGI", "Claude", "a"); ns.chat_post("Власник", "Claude", "b"); self.assertEqual([], pokes)
+            ns.say("готово"); self.assertEqual([1], pokes)
+
     def test_long_break_is_one_message(self):
         self.begin(); ns.events(); self.said.clear()
         for i in range(40, 47): self.mission(i, "done", answer=f"відповідь {i}")
@@ -97,7 +111,7 @@ class Tasks(unittest.TestCase):
     def test_old_stuck_task_is_found(self):
         self.mission(34, "done", answer=DONE); self.mission(35, "awaiting_review")
         self.page("old", text="2026-12-30 17:47: план сформовано. [MODE] MISSION request=34\n[MISSION_PLAN]")
-        self.page("wait", text="Місія #35"); self.page("mine", text="без номера")
+        self.page("wait", text="2027-01-01 10:00 (Pocket AGI): План місії #35 готовий"); self.page("mine", text="2027-01-01 10:00 (Claude): схоже на місію #34, глянь Місія #34")
         ns.reconcile(); n = self.queries
         self.assertEqual(["Готово", "В роботі", "В роботі"], [self.status(x) for x in ("old", "wait", "mine")])
         self.assertIn("486", self.text("old")); ns.reconcile(); self.assertEqual(n, self.queries)      # не частіше ніж раз на годину

@@ -134,7 +134,7 @@ class BehaviourTest {
         hubSrv.close()
         val live = Live(Hub(ctx), Bridge(ctx), java.io.File(ctx.filesDir, "live"))
         assertEquals(6, live.tasks!!.size); assertEquals(2, live.chat!!.size)
-        assertTrue(live.net.offline); assertEquals(1798800000L, live.net.at)
+        assertEquals(Net(false, 1798800000L), live.net)                     // час відомий, але тривоги ще немає
     }
 
     // ---------------- сповіщення ----------------

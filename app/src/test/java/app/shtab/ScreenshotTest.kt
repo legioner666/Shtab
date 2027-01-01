@@ -49,7 +49,11 @@ class ScreenshotTest {
     @Test fun video() { app(); tap("Ще"); tap("Відео"); shot("video") }
     @Test fun outside() { app(); tap("Задачі"); tap("Не зі Штабу"); shot("outside") }
     @Test fun tasks() { app(); tap("Задачі"); shot("tasks") }
-    @Test fun noPairing() { app(paired = false); shot("first_run") }
+    @Test fun noPairing() {
+        app(paired = false); shot("first_run"); tap("Команда")
+        rule.onNodeWithText("ще не спарено", substring = true).assertExists()
+        org.junit.Assert.assertTrue(hubSrv.requests.isEmpty())          // без коду нікого не питаємо
+    }
     @Test fun task() { app(go = Go(Tab.TASKS, Sample.id(54), 1)); shot("task") }
     @Test fun newTask() { app(); tap("Доручити", 1); rule.onNodeWithText("Що зробити").performTextInput("Порівняй канали\nFulFilms і Pip & Cloud: утримання, CTR, дохід"); settle(2); shot("new_task") }
     @Test fun inbox() { app(); tap("Від мене"); shot("inbox"); rule.onNode(hasScrollToIndexAction()).performScrollToIndex(3); settle(2); shot("inbox_2") }

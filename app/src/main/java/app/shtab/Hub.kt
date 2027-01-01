@@ -151,13 +151,12 @@ class Hub(context: Context) {
     )
 
     /** Сира відповідь: «Live» ще й зберігає її, щоб наступного разу показати дані одразу. */
-    suspend fun tasksJson(): JSONObject = get("/api/tasks")
-    suspend fun chatJson(): JSONObject = get("/api/chat")
+    suspend fun tasksJson(fresh: Boolean = false): JSONObject = get("/api/tasks" + if (fresh) "?fresh=1" else "")
+    suspend fun chatJson(fresh: Boolean = false): JSONObject = get("/api/chat" + if (fresh) "?fresh=1" else "")
     fun net(o: JSONObject) = Net(o.optBoolean("offline"), o.optLong("at"))
     fun tasks(o: JSONObject): List<Task> = items(o, "tasks").map(::task)
     fun chat(o: JSONObject): List<ChatMessage> = items(o, "messages").map(::msg)
 
-    suspend fun tasks(): List<Task> = tasks(tasksJson())
 
     suspend fun task(id: String): Task = task(get("/api/tasks/$id"))
 
@@ -215,7 +214,6 @@ class Hub(context: Context) {
         o.optString("id"), o.optString("author"), o.optString("to"), o.optString("text"), o.optString("time"),
     )
 
-    suspend fun chat(): List<ChatMessage> = chat(chatJson())
 
     suspend fun sendChat(text: String, to: String): ChatMessage {
         val o = JSONObject().put("text", text).put("to", to)

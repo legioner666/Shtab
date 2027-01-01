@@ -304,10 +304,10 @@ class Cache:
         self.fetch, self.ttl, self.lock = fetch, ttl, threading.Lock()
         self.value, self.at, self.ok_at, self.pause_till, self.error = None, 0, 0, 0, ""
 
-    def get(self):
+    def get(self, fresh=False):
         with self.lock:                 # паралельні запити чекають одного походу в Notion
             now = time.time()
-            if self.value is None or (now - self.at >= self.ttl and now >= self.pause_till):
+            if self.value is None or ((fresh or now - self.at >= self.ttl) and now >= self.pause_till):
                 try:
                     self.value = self.fetch()
                     self.at = self.ok_at = time.time()
@@ -354,7 +354,9 @@ def list_tasks():
             break
     pages += query_tasks({"page_size": 60, "sorts": [{"timestamp": "last_edited_time", "direction": "descending"}],
                           "filter": {"property": "Статус", "status": {"equals": "Готово"}}}).get("results", [])
-    return sorted((task_summary(p) for p in pages), key=lambda t: t["created"], reverse=True)
+    # У списку — лише останній запис журналу: увесь текст віддає /api/tasks/<id>.
+    rows = [{**t, "result": tl.last_entry(t["result"])[:1500]} for t in map(task_summary, pages)]
+    return sorted(rows, key=lambda t: t["created"], reverse=True)
 
 
 TASKS = Cache(list_tasks, 15)
@@ -691,7 +693,7 @@ class Hub(BaseHTTPRequestHandler):
             if method == "GET" and path == "/api/status":
                 return self.send_json(200, status())
             if method == "GET" and path == "/api/tasks":
-                tasks, net = TASKS.get()
+                tasks, net = TASKS.get("fresh" in q)
                 return self.send_json(200, {"tasks": tasks, **net})
             if method == "GET" and path == "/api/health":
                 return self.send_json(200, health())
@@ -741,7 +743,7 @@ class Hub(BaseHTTPRequestHandler):
             if method == "POST" and path in ("/api/talk/finish", "/api/talk/stop"):
                 return self.send_json(200, talk_end(path.endswith("stop")))
             if method == "GET" and path == "/api/chat":
-                msgs, net = CHAT.get()
+                msgs, net = CHAT.get("fresh" in q)
                 return self.send_json(200, {"messages": msgs, **net})
             if method == "POST" and path == "/api/chat":
                 d = json.loads(self.body(256 * 1024, "повідомлення завелике") or b"{}")

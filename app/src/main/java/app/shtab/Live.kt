@@ -57,12 +57,12 @@ class Live(val hub: Hub, val bridge: Bridge, private val dir: File) {
     /** Скільки рішень чекають саме власника: число на «Від мене». */
     val waiting get() = openAsks.size + approvals.size + ownerTasks.size + plans.size
     val unread get() = rooms.filter { it.mine }.sumOf { it.unread }
-    fun loading(vararg p: Part) = p.any { busy.containsKey(it) }
-    fun error(vararg p: Part) = p.firstNotNullOfOrNull { errors[it] }
+    fun error(vararg p: Part): String? =
+        if (hub.token.isBlank() && p.any { it != Part.INBOX && it != Part.ACCESS }) NOT_PAIRED else p.firstNotNullOfOrNull { errors[it] }
 
     init {
         runCatching {
-            tasks = hub.tasks(JSONObject(File(dir, "tasks.json").readText()).also { net = Net(true, hub.net(it).at) })
+            tasks = hub.tasks(JSONObject(File(dir, "tasks.json").readText()).also { net = Net(false, hub.net(it).at) })
             chat = hub.chat(JSONObject(File(dir, "chat.json").readText()))
         }
     }
@@ -131,6 +131,8 @@ class Live(val hub: Hub, val bridge: Bridge, private val dir: File) {
         }
     }
 }
+
+const val NOT_PAIRED = "«Штаб» ще не спарено. «Ще» → «Налаштування»: введи код із Termux (agi hub-pair)."
 
 /** Недописане не зникає: ні коли хаб не відповів, ні коли Android закрив додаток. */
 class Drafts(context: Context) {

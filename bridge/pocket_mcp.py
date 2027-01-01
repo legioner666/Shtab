@@ -39,6 +39,7 @@ import re
 import secrets
 import shlex
 import shutil
+import socket
 import sqlite3
 import struct
 import subprocess
@@ -647,17 +648,28 @@ def notion(method, path, body=None):
                                  data=json.dumps(body).encode() if body is not None else None,
                                  headers={"Authorization": f"Bearer {_notion_key()}", "Notion-Version": "2022-06-28",
                                           "Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            return json.loads(r.read())
-    except urllib.error.HTTPError as e:
+    # Повторюємо лише те, що не подвоїться: читання, зміну властивостей або запит, який точно не дійшов.
+    safe = method == "GET" or path.endswith("/query") or (method == "PATCH" and path.startswith("/pages/"))
+    for left in (1, 0):
+        t0 = time.monotonic()
         try:
-            msg = json.loads(e.read()).get("message", "")
-        except Exception:
-            msg = ""
-        raise ValueError(f"Notion {e.code}: {msg}")
-    except urllib.error.URLError as e:
-        raise ValueError(f"Notion unreachable (no internet?): {e.reason}")
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            if left and (e.code == 429 or (safe and e.code in (502, 503, 504))):
+                time.sleep(2)
+                continue
+            try:
+                msg = json.loads(e.read()).get("message", "")
+            except Exception:
+                msg = ""
+            raise ValueError(f"Notion {e.code}: {msg}")
+        except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
+            reason = getattr(e, "reason", e)
+            if left and (safe or isinstance(reason, socket.gaierror)) and time.monotonic() - t0 < 10:
+                time.sleep(1)
+                continue
+            raise ValueError(f"Notion unreachable (no internet?): {reason}")
 
 
 def _chunks(text, size=1900):

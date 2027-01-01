@@ -103,7 +103,8 @@ def call(method, path, body=None, version="2022-06-28"):
                 return json.load(r)
         except urllib.error.HTTPError as e:
             if left and (e.code == 429 or (safe and e.code in (502, 503, 504))):
-                time.sleep(min(float(e.headers.get("Retry-After") or 2), 10))
+                wait = str(e.headers.get("Retry-After") or "")
+                time.sleep(min(int(wait), 10) if wait.isdigit() else RETRY_PAUSE)
                 continue
             try:
                 msg = json.load(e).get("message", "")
@@ -921,7 +922,12 @@ def events():
         if r["status"] in FINAL and str(r["id"]) in links:
             close_task(links[str(r["id"])], r)
         if r["status"] in EVENT_TEXT and not lump:
-            say(event_line(r))
+            try:
+                say(event_line(r))
+            except ApiError as e:
+                if e.code in (401, 403, 429) or e.code >= 500:
+                    raise
+                log(f"подію #{r['id']} Notion не прийняв: {e}")      # одна погана подія не зупиняє решту назавжди
         seen[str(r["id"])] = r["status"]
         if not lump:
             save_json(EVENTS_STATE, seen)
@@ -941,16 +947,17 @@ def reconcile():
             return 0
     except OSError:
         pass
+    save_json(RECONCILE, {})            # позначка — одразу: збій не має повторюватись кожні дві хвилини
     links = {v: k for k, v in load_json(LINKS).items()}
     stuck = query_tasks({"and": [{"property": "Виконавець", "select": {"equals": "Pocket AGI"}},
                                  {"property": "Статус", "status": {"equals": "В роботі"}}]}, 50)
     for page in stuck:
-        found = re.findall(r"(?:request=|[Мм]ісі[яї] #)(\d+)", tl.full_text(call, page))
-        rid = links.get(page["id"]) or (found[-1] if found else None)
+        # Номер беремо лише з власних записів: згадка іншої місії в нотатці Claude чи GPT нічого не закриє.
+        found = re.findall(r"\[MODE\] \w+ request=(\d+)|\(Pocket AGI\): (?:План місії|Місія) #(\d+)", tl.full_text(call, page))
+        rid = links.get(page["id"]) or (next(filter(None, found[-1])) if found else None)
         row = core_row(int(rid)) if rid else None
         if row and row["status"] in FINAL:
             close_task(page["id"], row)
-    save_json(RECONCILE, {})
     return 0
 
 

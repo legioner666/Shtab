@@ -4,7 +4,7 @@ on:
   pull_request:
   workflow_dispatch:
 jobs:
-  termux-tests:        # міст, хаб, демон: те, що працює на телефоні в Termux
+  bridge-tests:        # міст, хаб, демон: те, що працює на телефоні в Termux
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
