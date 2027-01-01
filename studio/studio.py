@@ -310,7 +310,7 @@ def make_voice(ep, script):
 def make_pictures(ep, script, size):
     todo = []
     for i, s in enumerate(script["scenes"]):
-        prompt = f"{STYLE} The main character: {script['hero']} {s['picture']}"
+        prompt = f"{script.get('style', STYLE)} The main character: {script['hero']} {s['picture']}"
         out, key = os.path.join(ep, "pictures", f"{i + 1:02d}.png"), digest("p1", prompt, s["seed"], size)
         if not os.path.exists(out) or load(out + ".json", {}).get("key") != key:
             todo.append((i, prompt, s["seed"], out, key))
