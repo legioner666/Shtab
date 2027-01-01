@@ -135,6 +135,22 @@ class HubV2Test(unittest.TestCase):
             self.assertEqual(200, self.v2("POST", "/api/tasks", json.dumps({"title": "x", "executor": who}).encode())[0])
         self.assertEqual(["pull"], self.woken)
 
+    def test_answer_read_before_a_change_is_not_kept(self):
+        n = []
+        def fetch():
+            n.append(1)
+            if len(n) == 1:
+                c.drop()                    # власник змінив задачу, поки йшла стара відповідь
+            return len(n)
+        c = agi_hub.Cache(fetch, 99)
+        self.assertEqual([1, 2, 2], [c.get()[0] for _ in range(3)])
+
+    def test_long_task_for_pocket_agi_is_refused(self):
+        b = {"title": "Довга", "body": "я" * 4000}
+        for who, code in (("Pocket AGI", 400), ("Claude", 200)):
+            st, d, _ = self.v2("POST", "/api/tasks", json.dumps({**b, "executor": who}).encode())
+            self.assertEqual(code, st, d)
+
     def test_different_keys_create_two_tasks(self):
         body = json.dumps({"title": "T", "executor": "GPT"}).encode()
         self.v2("POST", "/api/tasks", body, {"Idempotency-Key": "key-aaaa-0001"})

@@ -145,6 +145,8 @@ fun App(hub: Hub, bridge: Bridge, studio: app.kadr.StudioModel, go: Go = Go()) {
     val live = remember { Live(hub, bridge, File(ctx.filesDir, "live")) }
     val drafts = remember { Drafts(ctx) }
     val seen = remember { Seen(ctx) }
+    val crashes = remember { Crashes(ctx) }
+    val version = appVersion()
     val scope = rememberCoroutineScope()
     val ui = remember { Ui(scope, SnackbarHostState()) }
     var tab by rememberSaveable { mutableStateOf(if (hub.token.isBlank()) Tab.SETTINGS else Tab.TEAM) }
@@ -199,16 +201,21 @@ fun App(hub: Hub, bridge: Bridge, studio: app.kadr.StudioModel, go: Go = Go()) {
                 who != null -> NewTaskScreen(live, drafts, ui, who) { creating = null }
                 task != null -> TaskScreen(live, drafts, seen, ui, task,
                     repeat = { old ->
-                        drafts["new.text"] = listOf(old.title, old.body.replace("Створено в додатку «Штаб».", "").trim()).filter { it.isNotBlank() }.joinToString("\n\n")
+                        drafts.prefill(listOf(old.title, old.body.replace("Створено в додатку «Штаб».", "").trim()).filter { it.isNotBlank() }.joinToString("\n\n"))
                         drafts["new.project"] = old.project
                         openTask = null; creating = old.executor
                     }) { openTask = null }
                 else -> kept.SaveableStateProvider(tab.name) {
                     when (tab) {
-                        Tab.TEAM -> TeamScreen(live, seen, ui,
+                        Tab.TEAM -> TeamScreen(live, seen, ui, crashes.last != null,
                             openInbox = { tab = Tab.INBOX }, assign = { creating = it },
                             write = { chatTo = it; tab = Tab.CHAT },
-                            openTasks = { taskFilter = it; tab = Tab.TASKS })
+                            openTasks = { taskFilter = it; tab = Tab.TASKS },
+                            report = {
+                                drafts.prefill("«Штаб» закрився через помилку: знайди й виправ\n\nШтаб $version · Android ${android.os.Build.VERSION.RELEASE} · " +
+                                    "${android.os.Build.MODEL}\n${crashes.last}\n\nЩо я робив перед цим: ")
+                                crashes.seen(); creating = "Claude"
+                            })
                         Tab.TASKS -> TasksScreen(live, seen, ui, taskFilter, { taskFilter = it }, { creating = it }) { openTask = it }
                         Tab.CHAT -> TalkTabs(live, drafts, ui) { ChatScreen(live, drafts, ui, chatTo) { chatTo = it } }
                         Tab.INBOX -> InboxScreen(live, ui, openChat = { tab = Tab.CHAT }, openPanel = { showPanel = true }) { openTask = it }

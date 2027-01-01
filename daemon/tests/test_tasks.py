@@ -137,6 +137,14 @@ class Tasks(unittest.TestCase):
         for x in ("дивись сюди", "План місії #41", "1. mul: 168, 3.", "2. sub: результат кроку 1, 18."): self.assertIn(x, t)
         self.assertNotIn("[MODE]", t); self.assertEqual({"41": "t1"}, ns.load_json(ns.LINKS))
 
+    def test_long_task_is_refused_not_cut(self):
+        self.page("long", "Нове")
+        with mock.patch.object(ns, "SUBMIT", "python x.py {file}"), mock.patch.object(ns, "adapter_missing", lambda: None), \
+                mock.patch.object(ns, "core_busy", lambda: False), mock.patch.object(ns, "body_text", lambda p: "я" * 4100), \
+                mock.patch.object(ns, "run_submit", side_effect=AssertionError("обрізану задачу передано ядру")):
+            ns.pull()
+        self.assertEqual("Потрібен власник", self.status("long")); self.assertIn("4000", self.text("long"))
+
     def test_pending_plans(self):
         self.mission(7, "awaiting_review"); self.mission(8, "done")
         p = ns.pending_plans()

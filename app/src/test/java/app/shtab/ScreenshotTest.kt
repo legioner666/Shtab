@@ -45,6 +45,7 @@ class ScreenshotTest {
     private fun shot(name: String) = rule.onAllNodes(isRoot())[0].captureRoboImage("build/shots/$name.png")
 
     @Test fun team() { app(); shot("team") }
+    @Test fun crash() { app.kadr.Diagnostics.capture(ctx, IllegalStateException()); app(); shot("crash"); tap("закрився через помилку"); shot("crash_task") }
     @Test fun more() { app(); tap("Ще"); shot("more") }
     @Test fun video() { app(); tap("Ще"); tap("Відео"); shot("video") }
     @Test fun outside() { app(); tap("Задачі"); tap("Не зі Штабу"); shot("outside") }
@@ -55,6 +56,7 @@ class ScreenshotTest {
         org.junit.Assert.assertTrue(hubSrv.requests.isEmpty())          // без коду нікого не питаємо
     }
     @Test fun task() { app(go = Go(Tab.TASKS, Sample.id(54), 1)); shot("task") }
+    @Test fun taskStart() { app(go = Go(Tab.TASKS, Sample.id(51), 1)); rule.onNodeWithText("Запустити в чаті Claude").assertExists(); shot("task_start") }
     @Test fun newTask() { app(); tap("Доручити", 1); rule.onNodeWithText("Що зробити").performTextInput("Порівняй канали\nFulFilms і Pip & Cloud: утримання, CTR, дохід"); settle(2); shot("new_task") }
     @Test fun inbox() { app(); tap("Від мене"); shot("inbox"); rule.onNode(hasScrollToIndexAction()).performScrollToIndex(3); settle(2); shot("inbox_2") }
     @Test fun agi() { app(); tap("Ще"); tap("Pocket AGI"); shot("agi") }

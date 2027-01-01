@@ -325,7 +325,12 @@ def pull():
     os.makedirs(INBOX, exist_ok=True)
     for t in fresh[:MAX_TASKS]:
         pid, name = t["id"], title(t)
-        goal = (name + "\n\n" + body_text(pid)).strip()[:MAX_CHARS]
+        goal = (name + "\n\n" + body_text(pid)).strip()
+        if len(goal) > MAX_CHARS:    # обрізана задача виконалась би не так, як її поставили
+            set_task(pid, "Потрібен власник", f"Опис задовгий: {len(goal)} знаків, а Pocket AGI читає до {MAX_CHARS}. "
+                     "Повтори коротшою або доручи Claude чи GPT.")
+            log(f"«{name[:60]}»: опис задовгий ({len(goal)} знаків), не передано")
+            continue
         path = os.path.join(INBOX, pid + ".txt")
         with open(path, "w", encoding="utf-8") as f:
             f.write(goal)
@@ -455,6 +460,7 @@ CHAT_MAX_PER_HOUR = int(E.get("CHAT_MAX_PER_HOUR", "12"))
 CHAT_STATE = os.path.join(DD, "run", "chat_answered")
 CHAT_RATE = os.path.join(DD, "run", "chat_rate")
 CHAT_LOCK = os.path.join(DD, "run", "chat.lock")
+CHAT_OUTBOX = os.path.join(DD, "run", "chat_outbox.json")
 PERSONA_FILE = os.path.join(AGI, "persona.txt")
 AUTHORS = {"Власник", "Pocket AGI", "Claude", "GPT"}
 RECIPIENTS = AUTHORS | {"Усім"}
@@ -619,6 +625,25 @@ def chat_post(author, to, text):
     return chat_msg(page)
 
 
+def deliver(msgs, *new):
+    """Надсилає [адресат, текст] від Pocket AGI. Що не дійшло, лежить на диску й піде наступного разу:
+    модель удруге не питаємо, а те, що вже є в розмові, не дублюємо."""
+    queue = load_json(CHAT_OUTBOX).get("items", []) + [list(x) for x in new]
+    if new:
+        save_json(CHAT_OUTBOX, {"items": queue})
+    while queue:
+        to, text = queue[0]
+        if not any(m["author"] == "Pocket AGI" and m["to"] == to and m["text"].strip() == text.strip() for m in msgs):
+            try:
+                chat_post("Pocket AGI", to, text)
+            except ApiError as e:
+                if e.code != 400:
+                    raise
+                log(f"розмова: Notion не прийняв повідомлення: {e}")      # не блокує решту черги
+        queue.pop(0)
+        save_json(CHAT_OUTBOX, {"items": queue})
+
+
 def llama_chat(messages, temperature=0.4):
     req = urllib.request.Request(
         LLAMA + "/v1/chat/completions", method="POST",
@@ -705,7 +730,7 @@ def talk_close():
             log(f"тема: підсумок — модель не відповіла ({e.__class__.__name__}), спробую пізніше")
             return 0
     if TEAM.finish(talk["id"], "done"):
-        say(f"🧵 Підсумок теми «{talk['topic'][:120]}»: {text}")
+        deliver(msgs, ["Власник", f"🧵 Підсумок теми «{talk['topic'][:120]}»: {text}"])
         log("тема: підсумок надіслано")
     return 0
 
@@ -718,6 +743,7 @@ def chat(locked=False):
     if core_busy() or TEAM.load()["paused"]:          # модель зайнята місією або на паузі — відповімо пізніше
         return 0
     msgs = chat_list(60)
+    deliver(msgs)
     talk = TEAM.active()
     if talk and talk["status"] != "active":
         talk = None
@@ -769,10 +795,7 @@ def chat(locked=False):
         with open(CHAT_STATE, "a", encoding="utf-8") as f:
             f.write(m["id"] + "\n")
         reply, ask = split_ask(reply, msgs, m["author"])
-        if reply:
-            chat_post("Pocket AGI", "Усім" if topical else m["author"], reply)
-        if ask:
-            chat_post("Pocket AGI", ask[0], ask[1])
+        deliver([], *([["Усім" if topical else m["author"], reply]] if reply else []), *([list(ask)] if ask else []))
         if not reply:
             continue
         rate.append(time.time())
@@ -1074,13 +1097,16 @@ def social():
     lock = chat_lock()
     if lock is None:
         return 0
+    refused = None
     for step in (events, reconcile, lambda: chat(locked=True), talk_close, messenger, initiative):
         try:
             step()
-        except ApiError:
-            raise
+        except ApiError as e:            # дошка й особисті чати обходяться без Notion, тож ідемо далі
+            refused = refused or e
         except Exception as e:
             log(f"розмова: крок {getattr(step, '__name__', 'chat')} — помилка {e.__class__.__name__}: {e}")
+    if refused:
+        raise refused
     return 0
 
 

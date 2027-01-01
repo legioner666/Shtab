@@ -48,9 +48,10 @@ class Ui(val scope: CoroutineScope, val snack: SnackbarHostState) {
     } }
 }
 
-/** Виконує дію; повертає текст помилки або null. */
+/** Виконує дію; повертає текст помилки (ціле речення: далі часто йде друге) або null. */
 suspend fun trouble(block: suspend () -> Unit): String? = try { block(); null }
-    catch (e: CancellationException) { throw e } catch (e: Exception) { e.message ?: "Помилка" }
+    catch (e: CancellationException) { throw e }
+    catch (e: Exception) { (e.message ?: "Помилка").trim().let { if (it.endsWith('.') || it.endsWith('!') || it.endsWith('…')) it else "$it." } }
 
 /** true, поки екран видно: відповідь, що прийшла запізно, не закриває чужий екран. */
 @Composable

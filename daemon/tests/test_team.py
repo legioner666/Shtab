@@ -1,5 +1,5 @@
 """Команда: пауза, теми, питання до Claude. python3 -m unittest discover -s tests (з папки daemon/)."""
-import os, sys, tempfile, time, unittest
+import os, sys, tempfile, time, unittest, urllib.error
 from unittest import mock
 RUN = tempfile.mkdtemp(prefix="teamtest_")
 os.environ.update(AGI_DIR=RUN, DAEMON_DIR=os.path.join(RUN, "daemon"))
@@ -11,7 +11,7 @@ import team as tm  # noqa: E402
 
 class Base(unittest.TestCase):
     def setUp(self):
-        for f in (ns.TEAM.path, ns.CHAT_STATE, ns.CHAT_RATE):
+        for f in (ns.TEAM.path, ns.CHAT_STATE, ns.CHAT_RATE, os.path.join(ns.DD, "run", "chat_outbox.json")):
             if os.path.exists(f): os.remove(f)
         self.msgs, self.prompts, self.answers, self.n = [], [], [], 0
         def post(author, to, text):
@@ -101,6 +101,47 @@ class Rules(Base):
     def test_old_rules_kept(self):
         self.add("Власник", "Усім", "Б"); ns.chat(True); self.assertEqual(1, len(self.said("Власник")))
         self.add("Власник", "Claude", "Ти де?"); ns.chat(True); self.assertEqual(1, len(self.said()))
+
+
+class Delivery(Base):
+    """Відповідь, яку модель уже склала, не губиться через зв'язок і не приходить двічі."""
+    def fail_once(self, error, arrived=False):
+        real, left = ns.chat_post, [1]
+        def post(author, to, text):
+            if left:
+                left.pop()
+                if arrived: real(author, to, text)
+                raise error
+            return real(author, to, text)
+        p = mock.patch.object(ns, "chat_post", post); p.start(); self.addCleanup(p.stop)
+
+    def test_answer_waits_for_the_connection(self):
+        self.fail_once(urllib.error.URLError("x")); self.add("Власник", "Pocket AGI", "Ти тут?")
+        with self.assertRaises(urllib.error.URLError): ns.chat(True)
+        self.assertEqual([], self.said()); ns.chat(True); ns.chat(True)
+        self.assertEqual((1, 1), (len(self.said("Власник")), len(self.prompts)))       # модель удруге не питали
+
+    def test_arrived_answer_is_not_doubled(self):
+        self.fail_once(TimeoutError(), arrived=True); self.add("Власник", "Pocket AGI", "Ти тут?")
+        with self.assertRaises(TimeoutError): ns.chat(True)
+        ns.chat(True); self.assertEqual(1, len(self.said()))
+
+    def test_refused_answer_does_not_block_the_next(self):
+        self.fail_once(ns.ApiError(400, "validation")); self.add("Власник", "Pocket AGI", "Раз?"); ns.chat(True)
+        self.add("Власник", "Pocket AGI", "Два?"); ns.chat(True); self.assertEqual(1, len(self.said()))
+
+    def test_summary_waits_too(self):
+        t = self.start(); ns.TEAM.finish(t["id"], "closing"); self.fail_once(urllib.error.URLError("x"))
+        with self.assertRaises(urllib.error.URLError): ns.talk_close()
+        ns.chat(True); ns.talk_close()
+        self.assertEqual(1, sum(x.startswith("🧵 Підсумок") for x in self.said("Власник")))
+
+    def test_private_chats_work_without_notion(self):
+        called = []
+        with mock.patch.object(ns, "events", side_effect=ns.ApiError(401, "x")), mock.patch.object(ns, "reconcile", lambda: 0), \
+                mock.patch.object(ns, "messenger", lambda: called.append(1)), mock.patch.object(ns, "initiative", lambda: 0):
+            with self.assertRaises(ns.ApiError): ns.social()
+        self.assertEqual([1], called)
 
 
 if __name__ == "__main__":

@@ -1064,22 +1064,25 @@ def t_shtab_brief(ag):
     with _pending_lock:
         part("YOUR REQUESTS, decided by the owner", [f"- {d['tool']}: {d['text']}" for d in _decided.pop(ag.id, [])])
     try:
-        rows = [_task_row(pg) for pg in notion("POST", f"/databases/{DB_TASKS}/query", {
+        res = notion("POST", f"/databases/{DB_TASKS}/query", {
             "page_size": 20, "sorts": [{"timestamp": "created_time", "direction": "ascending"}],
             "filter": {"and": [{"property": "Статус", "status": {"does_not_equal": "Готово"}},
-                               {"property": "Виконавець", "select": {"equals": ag.author}}]}}).get("results", [])]
+                               {"property": "Виконавець", "select": {"equals": ag.author}}]}})
         part("TASKS ASSIGNED TO YOU, oldest first (shtab_task shows one in full)", [
             f"- {r['id']} [{r['status']}, {r['priority'] or 'без пріоритету'}] {r['title']}"
-            + (f"\n  last note: {' '.join(r['result'].split())}" if r["result"] else "") for r in rows])
+            + (f"\n  last note: {' '.join(r['result'].split())}" if r["result"] else "")
+            for r in map(_task_row, res.get("results", []))] + (["- … you have more tasks: shtab_tasks"] if res.get("has_more") else []))
         pages = notion("POST", f"/databases/{DB_CHAT}/query", {
             "page_size": 60, "sorts": [{"timestamp": "created_time", "direction": "descending"}]}).get("results", [])[::-1]
         msgs = [_chat_row(pg) for pg in pages]
         old = _agent_state(ag, "chat_seen")
         seen = set((old or "").split())
         fresh = [m for m in msgs if m["author"] != ag.author and m["to"] in (ag.author, "Усім") and m["id"] not in seen]
-        fresh = fresh[-20:] if old is not None else fresh[-5:]  # перший раз — лише кінець розмови
-        part("NEW FOR YOU in «Розмова» (reply with shtab_say)", [
-            f"- {m['author']} → {m['to']}: {m['text'][:800]}" for m in fresh])
+        shown = fresh[-20:] if old is not None else fresh[-5:]  # перший раз — лише кінець розмови
+        part("NEW FOR YOU in «Розмова» (reply with shtab_say)", (
+            [f"- … and {len(fresh) - len(shown)} earlier messages: shtab_chat with limit=60"] if len(fresh) > len(shown) else [])
+            + [f"- {m['author']} → {m['to']}: {m['text'][:800]}" + ("… (cut, full text in shtab_chat)" if len(m["text"]) > 800 else "")
+               for m in shown])
         try:
             tm = _daemon_module("team")
             talk = tm.Team(str(DAEMON / "run")).active()

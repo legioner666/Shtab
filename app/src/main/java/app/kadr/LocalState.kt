@@ -53,12 +53,16 @@ object Diagnostics {
     private fun log(c:Context)=File(c.filesDir,"crash-history.txt")
     // Exception messages, request bodies, URIs and user text are deliberately excluded.
     @Synchronized fun capture(c:Context,t:Throwable) {
-        val point=t.stackTrace.filter { it.className.startsWith("app.kadr.") }.take(8)
+        // Справжня причина часто загорнута в іншу помилку; місця в нашому коді — насамперед, без них — де впала система.
+        val root=generateSequence(t) { it.cause }.take(10).last()
+        val frames=root.stackTrace.asList()+t.stackTrace
+        val point=frames.filter { it.className.startsWith("app.kadr.")||it.className.startsWith("app.shtab.") }.ifEmpty { frames }.distinct().take(8)
             .joinToString(" > ") { "${it.className}.${it.methodName}(${it.lineNumber})" }
         val f=log(c)
         val lines=if(f.exists()) f.readLines().takeLast(19) else emptyList()
-        f.writeText((lines+"${java.time.Instant.now()} · ${t.javaClass.name} · $point").joinToString("\n"))
+        f.writeText((lines+"${java.time.Instant.now()} · ${root.javaClass.name} · $point").joinToString("\n"))
     }
+    fun last(c:Context):String?=runCatching { log(c).readLines().last { it.isNotBlank() } }.getOrNull()
     fun report(c:Context):String {
         val f=log(c)
         return "Кадр 0.3.0 · Android API ${android.os.Build.VERSION.SDK_INT}\n"+

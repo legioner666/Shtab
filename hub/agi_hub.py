@@ -302,16 +302,17 @@ class Cache:
     """Остання відповідь Notion. Екрани питають часто, Notion — раз на кілька секунд; без зв'язку видно останнє відоме."""
     def __init__(self, fetch, ttl):
         self.fetch, self.ttl, self.lock = fetch, ttl, threading.Lock()
-        self.value, self.at, self.ok_at, self.pause_till, self.error = None, 0, 0, 0, ""
+        self.value, self.at, self.ok_at, self.pause_till, self.error, self.changes = None, 0, 0, 0, "", 0
 
     def get(self, fresh=False):
         with self.lock:                 # паралельні запити чекають одного походу в Notion
             now = time.time()
             if self.value is None or ((fresh or now - self.at >= self.ttl) and now >= self.pause_till):
+                before = self.changes
                 try:
                     self.value = self.fetch()
-                    self.at = self.ok_at = time.time()
-                    self.error = ""
+                    self.ok_at, self.error = time.time(), ""
+                    self.at = self.ok_at if before == self.changes else 0   # поки читали, щось змінили — спитаємо ще раз
                 except (ns.ApiError, OSError) as e:
                     self.error = f"Notion: {e}" if isinstance(e, ns.ApiError) else "немає зв'язку з Notion"
                     if self.value is None:
@@ -321,6 +322,7 @@ class Cache:
 
     def drop(self):
         """Власник щойно щось змінив — наступний запит іде в Notion."""
+        self.changes += 1
         self.at = self.pause_till = 0
 
 
@@ -395,6 +397,8 @@ def create_task(d):
         raise ValueError("потрібна назва задачі")
     if executor not in EXECUTORS or (project and project not in PROJECTS) or priority not in PRIORITIES:
         raise ValueError("недопустиме значення поля")
+    if executor == "Pocket AGI" and len(title) + len(body) > ns.MAX_CHARS - 60:      # 60 — службовий рядок і відступи
+        raise ValueError(f"Pocket AGI читає до {ns.MAX_CHARS - 60} знаків, а тут {len(title) + len(body)}. Скороти або доручи Claude чи GPT")
     episode = str(d.get("episode_id") or "").strip()
     if episode and not EPISODE_ID.match(episode):
         raise ValueError("недопустимий episode_id")

@@ -37,8 +37,8 @@ const val OFF_WARNING = "Його посилання й вхід одразу п
 /** Головний екран: хто чим зайнятий, кому доручити, що чекає рішення власника. */
 @Composable
 fun TeamScreen(
-    live: Live, seen: Seen, ui: Ui,
-    openInbox: () -> Unit, assign: (String) -> Unit, write: (String) -> Unit, openTasks: (String) -> Unit,
+    live: Live, seen: Seen, ui: Ui, crashed: Boolean,
+    openInbox: () -> Unit, assign: (String) -> Unit, write: (String) -> Unit, openTasks: (String) -> Unit, report: () -> Unit,
 ) {
     var busy by remember { mutableStateOf(false) }
     var closing by remember { mutableStateOf<String?>(null) }
@@ -60,6 +60,7 @@ fun TeamScreen(
         if (tasks == null && live.error(Live.Part.TASKS) == null) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Gold)
         Trouble(live, tasks != null, Live.Part.TASKS, Live.Part.TEAM, Live.Part.CHAT)
         val pad = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+        if (crashed) Notice("«Штаб» закрився через помилку", "Передати Claude, щоб виправив", Danger, pad, report)
         if (live.waiting > 0) Notice("Чекає твого рішення: ${live.waiting}", "Відкрити «Від мене»", Amber, pad, openInbox)
         val fresh = seen.fresh(tasks.orEmpty()).size
         if (fresh > 0) Notice("Нові результати: $fresh", "Готово, але ти ще не дивився", Good, pad) { openTasks(DONE) }

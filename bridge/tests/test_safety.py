@@ -208,6 +208,16 @@ class Bridge070(tb.BridgeTest):
         finally:
             key.write_text("secret_TEST")
 
+    def test_brief_says_what_it_did_not_show(self):
+        self.ok(self.gpt, "shtab_brief")
+        for i in range(23):
+            self.ok("CL", "shtab_say", {"text": f"Думка {i}", "to": "GPT"})
+            self.new("GPT", f"Дрібниця {i}")
+        text = self.ok(self.gpt, "shtab_brief")
+        self.assertIn("Думка 22", text)
+        self.assertIn("3 earlier messages", text)
+        self.assertIn("more tasks", text)
+
     def test_ai_learns_the_decision(self):
         self.admin("/agents/claude", {"approval": True})
         for action in ("approve", "reject"):

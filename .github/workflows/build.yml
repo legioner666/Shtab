@@ -16,6 +16,7 @@ jobs:
       - run: pip install "mcp>=1.30,<2" && python bridge/tests/test_connector.py && python bridge/tests/test_oauth.py
       - run: cd hub && python -m unittest discover -s tests
       - run: cd daemon && python -m unittest discover -s tests
+      - run: cd tools && python -m unittest discover -s tests
   build:
     runs-on: ubuntu-latest
     steps:

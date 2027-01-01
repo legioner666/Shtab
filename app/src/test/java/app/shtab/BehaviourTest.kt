@@ -92,6 +92,24 @@ class BehaviourTest {
         rule.onNodeWithText("Відповісти → Claude").assertDoesNotExist()                  // екран закрито, список на місці
     }
 
+    @Test fun crashBecomesATask() {
+        Drafts(ctx)["new.text"] = "недописане"
+        app.kadr.Diagnostics.capture(ctx, RuntimeException("обгортка", IllegalStateException("таємний текст")))
+        app(); tap("закрився через помилку")
+        hubSrv.answers["POST /api/tasks"] = Sample.tasks[3]
+        tap("Створити")
+        val sent = body(hubSrv.posts("/api/tasks").single())
+        assertEquals("Claude", sent.getString("executor")); assertTrue(sent.getString("title").startsWith("«Штаб» закрився"))
+        val text = sent.getString("body")
+        assertTrue(text, "IllegalStateException · app.shtab.BehaviourTest.crashBecomesATask(" in text && "недописане" in text)
+        assertFalse("таємний" in text)                                    // тексти й дані у звіт не йдуть
+        rule.onNodeWithText("закрився через помилку", substring = true).assertDoesNotExist()
+        assertNull(Crashes(ctx).last)
+        app.kadr.Diagnostics.capture(ctx, IllegalStateException()); assertNotNull(Crashes(ctx).last)
+        shadowOf(ctx.packageManager).getInternalMutablePackageInfo(ctx.packageName).lastUpdateTime = System.currentTimeMillis() + 1000
+        assertNull(Crashes(ctx).last)                                     // падіння старої версії вже не цікаве
+    }
+
     @Test fun taskHandedToOwnerReturnsToItsSender() {
         app(Go(Tab.TASKS, Sample.id(55), 1)); hubSrv.answers["POST /api/tasks/" + Sample.id(55)] = Sample.tasks[2]
         rule.onNode(hasSetTextAction()).performTextInput("Перший"); settle(2)

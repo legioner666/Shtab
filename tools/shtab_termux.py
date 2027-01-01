@@ -22,10 +22,12 @@ import urllib.request
 SOURCE = "https://raw.githubusercontent.com/legioner666/Shtab/{}/{}"
 HOME = os.environ.get("SHTAB_HOME") or os.path.expanduser("~")
 LIVE = "SHTAB_HOME" not in os.environ        # у перевірці на комп'ютері процеси не чіпаємо
-BACKUP = os.path.join(HOME, "pocket-agi", "backups", "before_shtab_090")
+BACKUPS = os.path.join(HOME, "pocket-agi", "backups", "shtab")          # по папці на кожне встановлення
+MINE = os.path.join(HOME, "pocket-agi", "daemon", "run", "shtab_installed.json")      # суми файлів, які ставив цей скрипт
 BRIDGE = "pocket_mcp.py"
-# Куди → звідки й які версії можуть там стояти (None — файлу ще немає). Незнайомий файл не перезаписуємо:
-# можливо, його змінив хтось інший, і та робота пропала б. Нові модулі — першими, щоб демон не застав пів набору.
+# Куди → звідки й які версії могли там стояти до цього скрипта (None — файлу ще немає); свої він пам'ятає сам (MINE).
+# Незнайомий файл не перезаписуємо: можливо, його змінив хтось інший, і та робота пропала б.
+# Нові модулі — першими, щоб демон не застав пів набору.
 FILES = {
     "pocket-agi/daemon/tasklog.py": ("daemon/tasklog.py", [None]),
     "pocket-agi/daemon/team.py": ("daemon/team.py", [None, "fbc61d473083c4309919c24434fca9858823cb24f0c48f6d0ac7ff2176a73d4f"]),
@@ -124,23 +126,33 @@ def restart(pattern, port, wait, check, want):
 
 
 def restart_all(hub="", bridge="", with_bridge=True):
-    a = restart(r"agi_hub\.py", 8091, 150, lambda: answer(
+    a = restart(r"^[^ ]*python[^ ]* [^ ]*agi_hub\.py$", 8091, 150, lambda: answer(
         "http://127.0.0.1:8091/api/ping", "X-Hub-Token", full("pocket-agi/daemon/run/hub_token")), hub)
-    b = restart(r"python.*pocket_mcp\.py$", 8766, 60, lambda: answer(
+    b = restart(r"^[^ ]*python[^ ]* [^ ]*pocket_mcp\.py$", 8766, 60, lambda: answer(
         "http://127.0.0.1:8766/admin/status", "X-Admin-Token", full(".pocket_mcp_admin")), bridge) if with_bridge else None
     return a, b
 
 
 def undo():
+    """Усі файли — такі, як перед останнім встановленням, а не суміш версій."""
+    last = max(os.listdir(BACKUPS), default="") if os.path.isdir(BACKUPS) else ""
     done = 0
     for f in FILES:
-        b = os.path.join(BACKUP, os.path.basename(f))
-        if os.path.exists(b):
+        b = os.path.join(BACKUPS, last, os.path.basename(f))
+        if last and os.path.exists(b):
             put(f, open(b, "rb").read())
             done += 1
     if done:
         restart_all()
     return done
+
+
+def mine():
+    try:
+        with open(MINE) as f:
+            return set(json.load(f))
+    except (OSError, ValueError, TypeError):
+        return set()
 
 
 def version(code, name):
@@ -153,12 +165,12 @@ def main(argv):
     print("1/5 Завантажую…", flush=True)
     data = sources(argv[0] if argv else "")
     print("2/5 Звіряю версії на телефоні", flush=True)
-    todo, skip = [], []
+    todo, skip, own = [], [], mine()
     for f, (src, known) in FILES.items():
         cur = read(f)
         if cur == data[src]:
             continue
-        if (sha(cur) if cur is not None else None) in known:
+        if (sha(cur) if cur is not None else None) in own.union(known):
             todo.append(f)
         elif f == BRIDGE:
             skip.append(f)                  # міст міг оновити хтось інший; решта працює і без нього
@@ -179,21 +191,29 @@ def main(argv):
                 print(r.stderr[-1500:])
                 stop("Тести не пройшли. Нічого не змінено. Надішли цей текст Claude.")
     print("4/5 Роблю копію і ставлю", flush=True)
-    os.makedirs(BACKUP, exist_ok=True)
-    for f in todo:
+    sec, ns = divmod(time.time_ns(), 10 ** 9)        # одна мить на обидві частини: за назвою шукаємо останню папку
+    folder = os.path.join(BACKUPS, time.strftime("%Y%m%d_%H%M%S", time.localtime(sec)) + f"_{ns:09d}")
+    os.makedirs(folder)
+    for f in FILES:
         cur = read(f)
-        if cur is not None:
-            open(os.path.join(BACKUP, os.path.basename(f)), "wb").write(cur)
+        if cur is not None and f not in skip:
+            with open(os.path.join(folder, os.path.basename(f)), "wb") as o:
+                o.write(cur)
     try:
+        with open(MINE + ".new", "w") as o:
+            json.dump(sorted(own | {sha(b) for b in data.values()}), o)
+        os.replace(MINE + ".new", MINE)
         for f in todo:
             put(f, data[FILES[f][0]])
     except OSError as e:
         undo()
+        shutil.rmtree(folder)        # «--undo» і далі веде до версії перед останнім вдалим встановленням
         stop(f"Не записалось ({e}). Повернуто стару версію.")
     print("5/5 Перезапускаю, це до 3 хвилин", flush=True)
     hub, bridge = restart_all(version(data["hub/agi_hub.py"], "HUB_VERSION"), version(data["bridge/pocket_mcp.py"], "VERSION"), BRIDGE in todo)
     if hub is False or bridge is False:
         undo()
+        shutil.rmtree(folder)
         stop("Не запустилось: " + " і ".join(n for n, x in (("хаб", hub), ("міст", bridge)) if x is False) + ". Повернуто стару версію.")
     if skip:
         print("⚠️ Міст іншої версії, його не чіпав. Напиши про це Claude.")

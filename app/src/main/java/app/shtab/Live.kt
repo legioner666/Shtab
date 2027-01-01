@@ -148,6 +148,21 @@ class Drafts(context: Context) {
     }
 
     fun clear(vararg keys: String) { p.edit().apply { keys.forEach(::remove); remove("seed") }.apply() }
+
+    /** Готовий текст нової задачі. Недописане до того не зникає, а лишається нижче. */
+    fun prefill(text: String) { this["new.text"] = listOf(text, this["new.text"]).filter { it.isNotBlank() }.distinct().joinToString("\n\n— — —\n") }
+}
+
+/** Падіння цієї версії, про яке власник ще не знає: час, вид помилки й місце в коді. Текстів і даних там немає. */
+class Crashes(context: Context) {
+    private val p = context.getSharedPreferences("crash", Context.MODE_PRIVATE)
+    private val updated = runCatching { context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime }.getOrDefault(0)
+    var last by mutableStateOf(app.kadr.Diagnostics.last(context)?.takeIf { it != p.getString("seen", "") && at(it) >= updated })
+        private set
+
+    private fun at(line: String) = runCatching { java.time.Instant.parse(line.substringBefore(" · ")).toEpochMilli() }.getOrDefault(0)
+
+    fun seen() { p.edit().putString("seen", last).apply(); last = null }
 }
 
 /** Які готові задачі власник уже бачив: нові результати не губляться серед старих. */
