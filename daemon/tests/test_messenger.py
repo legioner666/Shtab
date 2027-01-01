@@ -1,5 +1,5 @@
 """Месенджер: кімнати, непрочитане, поведінка Pocket AGI."""
-import os, sys, unittest
+import os, sys, tempfile, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from unittest import mock
 from test_team import Base, ns  # noqa: E402
@@ -52,6 +52,18 @@ class Store(Base):
             with mock.patch.object(ns, "BOARD_POST_GAP", -1):
                 for _ in range(6): ns.messenger()
             self.assertEqual(3, len(self.own()))
+
+
+class Keep(unittest.TestCase):
+    def test_owner_chats_are_never_trimmed(self):
+        m = ms.Messenger(os.path.join(tempfile.mkdtemp(), "m.sqlite"))
+        with mock.patch.object(ms, "KEEP", 3), mock.patch.object(ms, "PER_HOUR", 999):
+            for i in range(6):
+                m.send("Claude", "Власник", f"особисте {i}")
+            for i in range(6):
+                m.send("GPT", "Дошка", f"дошка {i}")
+        self.assertEqual(6, len(m.read("Власник|Claude")))
+        self.assertEqual(["дошка 3", "дошка 4", "дошка 5"], [x["text"] for x in m.read("Дошка")])
 
 
 if __name__ == "__main__":

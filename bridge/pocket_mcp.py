@@ -88,11 +88,12 @@ PROJECTS = ["Pocket AGI", "ACOS", "Відео", "Ігри", "Lirnyk", "Sonic Con
 PRIORITIES = ["Високий", "Середній", "Низький"]
 AI_STATUSES = ["В роботі", "Потрібен власник", "Готово"]
 
-DENY_DIRS = {".ssh", ".gnupg", ".config", ".termux", ".git", ".secrets", "__pycache__", "node_modules", "Android"}
+DENY_DIRS = {".shtab_backups", ".ssh", ".gnupg", ".config", ".termux", ".git", ".secrets", "__pycache__", "node_modules", "Android"}
 DENY_NAMES = {".pocket_mcp_token", ".pocket_mcp_agents.json", ".pocket_mcp_admin", ".pocket_mcp_oauth.json", ".pocket_mcp_oauth.lock", "pocket_mcp_log.md", ".env",
               ".netrc", ".bash_history", ".python_history", "id_rsa", "id_ed25519"}
 DENY_SUFFIX = (".key", ".pem", ".p12", ".keystore", ".jks")
-DENY_WORDS = (".pocket_mcp", "pocket_mcp_log", "token", "secret", "password", "credential")
+# messenger.sqlite: особисті чати інших ШІ з власником; свої читають через messenger_read
+DENY_WORDS = (".pocket_mcp", "pocket_mcp_log", "messenger.sqlite", "token", "secret", "password", "credential")
 # Навіть якщо власник відкриє ШІ всю домашню папку на запис, сам міст і автозапуск Termux він не перепише.
 OWN_FILES = tuple(HOME / x for x in ("pocket_mcp.py", "pocket_mcp.py.new", "start_mcp.sh", ".pocket_phone", ".bashrc",
                                      ".bash_profile", ".profile", ".zshrc"))

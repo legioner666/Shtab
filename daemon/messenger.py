@@ -12,7 +12,7 @@ MEMBERS = ("Власник", "Pocket AGI", "Claude", "GPT")
 BOARD = "Дошка"
 MAX_TEXT = 4000
 PER_HOUR = 60
-KEEP = 5000
+KEEP = 5000                  # стільки повідомлень лишаємо в кімнаті; чати з власником не обрізаємо ніколи
 
 
 def room_of(author, to):
@@ -67,7 +67,9 @@ class Messenger:
             if db.execute("SELECT COUNT(*) FROM msgs WHERE author=? AND at>?", (author, now - 3600)).fetchone()[0] >= PER_HOUR:
                 raise ValueError(f"не більше {PER_HOUR} повідомлень на годину")
             i = db.execute("INSERT INTO msgs(room, author, text, at) VALUES (?,?,?,?)", (room, author, text, now)).lastrowid
-            db.execute("DELETE FROM msgs WHERE id<=?", (i - KEEP,))
+            if "Власник" not in parties(room):
+                db.execute("DELETE FROM msgs WHERE room=? AND id<=(SELECT id FROM msgs WHERE room=? "
+                           "ORDER BY id DESC LIMIT 1 OFFSET ?)", (room, room, KEEP))
         return {"id": i, "room": room, "author": author, "text": text, "at": now}
 
     def read(self, room, limit=50, reader=None):

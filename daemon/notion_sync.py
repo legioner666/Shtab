@@ -14,7 +14,9 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -23,6 +25,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import messenger as ms  # noqa: E402
+import tasklog as tl  # noqa: E402
 import team as tm  # noqa: E402
 
 E = os.environ
@@ -41,6 +44,7 @@ MAX_CHARS = 4000
 LOG = os.path.join(AGI, "logs", "daemon.log")
 STATE = os.path.join(DD, "run", "notion_submitted")
 RETRIES = os.path.join(DD, "run", "notion_retries")
+LINKS = os.path.join(DD, "run", "notion_links.json")       # місія ядра → сторінка задачі
 PULL_LOCK = os.path.join(DD, "run", "notion_pull.lock")
 INBOX = os.path.join(AGI, "inbox")
 
@@ -90,19 +94,32 @@ def call(method, path, body=None, version="2022-06-28"):
             "Content-Type": "application/json",
         },
     )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            return json.load(r)
-    except urllib.error.HTTPError as e:
+    # Повторюємо лише те, що не подвоїться: читання, зміну властивостей або запит, який точно не дійшов.
+    safe = method == "GET" or path.endswith("/query") or (method == "PATCH" and path.startswith("/v1/pages/"))
+    for left in (2, 1, 0):
+        t0 = time.monotonic()
         try:
-            msg = json.load(e).get("message", "")
-        except Exception:
-            msg = ""
-        raise ApiError(e.code, msg[:200]) from None
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if left and (e.code == 429 or (safe and e.code in (502, 503, 504))):
+                time.sleep(min(float(e.headers.get("Retry-After") or 2), 10))
+                continue
+            try:
+                msg = json.load(e).get("message", "")
+            except Exception:
+                msg = ""
+            raise ApiError(e.code, msg[:200]) from None
+        except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
+            not_sent = isinstance(getattr(e, "reason", None), socket.gaierror)
+            if left and (safe or not_sent) and time.monotonic() - t0 < 10:
+                time.sleep(RETRY_PAUSE)
+                continue
+            raise
 
 
-def plain(rt):
-    return "".join(x.get("plain_text", "") or x.get("text", {}).get("content", "") for x in rt or [])
+RETRY_PAUSE = 2
+plain = tl.plain
 
 
 def title(page):
@@ -113,11 +130,16 @@ def title(page):
 
 
 def body_text(pid):
-    out = []
-    for b in call("GET", f"/v1/blocks/{pid}/children?page_size=100").get("results", []):
-        v = b.get(b.get("type", ""), {})
-        if isinstance(v, dict) and "rich_text" in v:
-            out.append(plain(v["rich_text"]))
+    out, cursor = [], ""
+    for _ in range(10):
+        r = call("GET", f"/v1/blocks/{pid}/children?page_size=100" + (f"&start_cursor={cursor}" if cursor else ""))
+        for b in r.get("results", []):
+            v = b.get(b.get("type", ""), {})
+            if isinstance(v, dict) and "rich_text" in v:
+                out.append(plain(v["rich_text"]))
+        cursor = r.get("next_cursor") or ""
+        if not r.get("has_more") or not cursor:
+            break
     return "\n".join(x for x in out if x)
 
 
@@ -128,7 +150,11 @@ FILTER = {"and": [
 
 
 def query_new():
-    body = {"filter": FILTER, "page_size": 20}
+    return query_tasks(FILTER, 20)
+
+
+def query_tasks(flt, size):
+    body = {"filter": flt, "page_size": size}
     if DS:  # новий API (data sources); якщо недоступний — старий через базу
         try:
             return call("POST", f"/v1/data_sources/{DS}/query", body, "2025-09-03").get("results", [])
@@ -138,11 +164,42 @@ def query_new():
     return call("POST", f"/v1/databases/{DB}/query", body).get("results", [])
 
 
-def set_task(pid, status, result):
-    call("PATCH", f"/v1/pages/{pid}", {"properties": {
-        "Статус": {"status": {"name": status}},
-        "Результат": {"rich_text": [{"type": "text", "text": {"content": result[:1900]}}]},
-    }})
+def set_task(pid, status, note):
+    """Новий статус і запис у журнал задачі. Попередні записи (і відповіді власника) лишаються."""
+    with tl.lock(os.path.join(DD, "run")):
+        page = call("GET", f"/v1/pages/{pid}")
+        call("PATCH", f"/v1/pages/{pid}", {"properties": {
+            "Статус": {"status": {"name": status}},
+            "Результат": {"rich_text": tl.add_entry(call, page, "Pocket AGI", note)},
+        }})
+
+
+def save_json(path, data):
+    """Через тимчасовий файл: обрив посередині не псує стан."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(path + ".tmp", path)
+
+
+def load_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def poke():
+    """Просить додаток «Штаб» перевірити нове зараз, а не за 15 хвилин. Вмісту не передає."""
+    am = E.get("SHTAB_AM") or shutil.which("am")
+    if am:
+        try:
+            subprocess.run([am, "broadcast", "--user", "0", "-n", "app.shtab/.PokeReceiver"], timeout=20,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
 
 def submitted():
@@ -280,16 +337,24 @@ def pull():
         if release:
             v236_release(receipt)
         tail = out[-300:]
-        stamp = time.strftime("%Y-%m-%d %H:%M")
+        mission = re.search(r"request=(\d+)|(?:FAST|місі\w+) #(\d+)", out)
+        mission = int(mission[1] or mission[2]) if mission else None
+        if mission:
+            links = load_json(LINKS)
+            links[str(mission)] = pid
+            save_json(LINKS, dict(sorted(links.items(), key=lambda x: int(x[0]))[-300:]))
         if code == 2 and NOT_ADAPTER.search(out):
             code = 1001      # це помилка Python, а не відповідь адаптера
         if code == 2:      # план сформовано, чекає підтвердження — нормальний результат
             mark_submitted(pid)
-            set_task(pid, "В роботі", f"{stamp}: план сформовано, чекає твого підтвердження в панелі. {tail}")
+            steps = plan_steps(mission) if mission else []
+            set_task(pid, "В роботі", f"План місії #{mission or '?'} готовий і чекає твого рішення у «Від мене»."
+                     + ("\n" + "\n".join(steps) if steps else ""))
             log(f"«{name[:60]}»: план чекає підтвердження")
         elif code == 0:
             mark_submitted(pid)
-            set_task(pid, "Готово", f"{stamp}: виконано в Pocket AGI. {tail}")
+            row = core_row(mission) if mission else None
+            set_task(pid, "Готово", "Виконано. " + (human_answer(row["answer"]) if row else out[-1500:]))
             log(f"«{name[:60]}»: виконано")
         elif code == 75:   # STOP: не позначаємо, спробуємо після запуску системи
             log(f"«{name[:60]}»: встановлено STOP — передачу відкладено")
@@ -302,14 +367,40 @@ def pull():
             mark_submitted(pid)
             why = ("не відповіло вчасно" if code is None
                    else "помилка запуску адаптера" if code == 1001 else f"код {code}")
-            set_task(pid, "Потрібен власник", f"{stamp}: не вдалося передати в Pocket AGI ({why}). {tail}")
+            set_task(pid, "Потрібен власник", f"Не вдалося виконати в Pocket AGI ({why}). {tail}")
             log(f"«{name[:60]}»: не передано ({why})")
     if len(fresh) > MAX_TASKS:
         log(f"ще {len(fresh) - MAX_TASKS} задач чекають наступної синхронізації")
     return 0
 
 
+def daily_backup():
+    """Копії баз, яких немає в контрольних точках ядра: месенджер і звернення до власника. Зберігає 7 днів.
+
+    Папка поза ~/pocket-agi: її можуть читати ШІ, а чужі відповіді власника їм не призначені."""
+    import sqlite3
+    from contextlib import closing
+    dest = os.path.expanduser(E.get("SHTAB_BACKUPS", "~/.shtab_backups"))
+    os.makedirs(dest, mode=0o700, exist_ok=True)
+    for src in (MSG.path, os.path.expanduser(E.get("SHTAB_OWNER_DB", "~/.pocket_mcp_owner.sqlite"))):
+        if not os.path.isfile(src):
+            continue
+        name = os.path.basename(src).lstrip(".").split(".")[0]
+        out = os.path.join(dest, f"{name}_{time.strftime('%Y%m%d')}.sqlite")
+        with closing(sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=10)) as a, \
+                closing(sqlite3.connect(out + ".tmp")) as b:
+            a.backup(b)
+        os.chmod(out + ".tmp", 0o600)
+        os.replace(out + ".tmp", out)
+        for old in sorted(x for x in os.listdir(dest) if x.startswith(name + "_") and x.endswith(".sqlite"))[:-7]:
+            os.remove(os.path.join(dest, old))
+
+
 def report():
+    try:
+        daily_backup()
+    except Exception as e:
+        log(f"копія баз «Штабу» не вдалася ({e.__class__.__name__}: {e})")
     ctl = os.path.join(DD, "agictl.sh")
 
     def run(arg):
@@ -506,19 +597,22 @@ def chat_list(limit=60):
 
 
 def chat_post(author, to, text):
-    text = text.strip()[:6000]
+    text = text.strip()
     if author not in AUTHORS or to not in RECIPIENTS or not text:
         raise ValueError("недопустиме повідомлення")
-    chunks = [text[i:i + 1900] for i in range(0, len(text), 1900)]
+    if len(text) > 30000:
+        raise ValueError("повідомлення довше за 30 000 знаків — передай його файлом")
     page = call("POST", "/v1/pages", {
         "parent": {"database_id": CHAT_DB},
         "properties": {
             "Повідомлення": {"title": [{"type": "text", "text": {"content": text[:100]}}]},
             "Автор": {"select": {"name": author}},
             "Кому": {"select": {"name": to}},
-            "Текст": {"rich_text": [{"type": "text", "text": {"content": c}} for c in chunks]},
+            "Текст": {"rich_text": tl.rich(text)},
         },
     })
+    if author != "Власник" and to == "Власник":
+        poke()
     return chat_msg(page)
 
 
@@ -694,11 +788,14 @@ INIT_STATE = os.path.join(DD, "run", "initiative_log")
 INITIATIVE_PER_DAY = int(E.get("INITIATIVE_PER_DAY", "2"))
 INITIATIVE_HOURS = E.get("INITIATIVE_HOURS", "9-21")
 EVENT_TEXT = {
-    "done": "✅ Задачу #{id} виконано: «{goal}».",
+    "done": "✅ Задачу #{id} виконано: «{goal}». {answer}",
     "failed": "⚠️ Задача #{id} не вдалася: «{goal}». Причина: {error}",
-    "awaiting_review": "📝 Для задачі #{id} «{goal}» план готовий і чекає твого підтвердження: вкладка Pocket AGI → «Відкрити панель».",
+    "awaiting_review": "📝 Для задачі #{id} «{goal}» план готовий і чекає твого рішення у «Від мене».",
     "cancelled": "Задачу #{id} «{goal}» скасовано.",
 }
+# Чим закінчується задача в Notion, коли ядро завершило її місію
+FINAL = {"done": "Готово", "failed": "Потрібен власник", "cancelled": "Готово"}
+RECONCILE = os.path.join(DD, "run", "reconcile_last")
 
 
 def say(text, to="Власник"):
@@ -706,36 +803,154 @@ def say(text, to="Власник"):
     return 0
 
 
-def events():
-    """Повідомляє власника про зміни статусу задач у базі ядра (лише читання БД)."""
-    if not os.path.isfile(AGI_DB):
-        return 0
+def core_rows(sql, args=()):
+    """Запит до бази ядра, лише читання."""
     import sqlite3
-    con = sqlite3.connect(f"file:{AGI_DB}?mode=ro", uri=True, timeout=10)
+    from contextlib import closing
+    if not os.path.isfile(AGI_DB):
+        return []
+    with closing(sqlite3.connect(f"file:{AGI_DB}?mode=ro", uri=True, timeout=10)) as con:
+        con.row_factory = sqlite3.Row
+        return con.execute(sql, args).fetchall()
+
+
+def core_row(rid):
+    return next(iter(core_rows("SELECT id, status, goal, answer, error FROM user_answers WHERE id=?", (rid,))), None)
+
+
+def clean_goal(goal):
+    g = (goal or "").strip()
+    if g.startswith("mission {") and '"goal":"' in g:
+        g = g.split('"goal":"', 1)[1].split('"', 1)[0]
+    return g.replace("Створено в додатку «Штаб».", "").strip()
+
+
+def human_answer(raw):
+    """Відповідь ядра словами: «Результат: 486» замість JSON на кілька сторінок."""
+    raw = (raw or "").strip()
     try:
-        rows = con.execute("SELECT id, status, goal, error FROM user_answers ORDER BY id DESC LIMIT 200").fetchall()
-    finally:
-        con.close()
-    first = not os.path.exists(EVENTS_STATE)
-    seen = {} if first else json.load(open(EVENTS_STATE, encoding="utf-8"))
-    news = []
-    for rid, status, goal, error in rows:
-        key = str(rid)
-        if seen.get(key) != status:
-            if not first and status in EVENT_TEXT:
-                g = (goal or "").strip().replace("\n", " ")
-                if g.startswith("mission {") and '"goal":"' in g:
-                    g = g.split('"goal":"', 1)[1].split('"', 1)[0]
-                news.append(EVENT_TEXT[status].format(id=rid, goal=g[:90], error=(error or "невідома")[:200]))
-            seen[key] = status
-    with open(EVENTS_STATE, "w", encoding="utf-8") as f:
-        json.dump(seen, f)
-    if len(news) > 4:
-        news = news[:3] + [f"…і ще {len(news) - 3} змін статусу. Деталі — у вкладці «Задачі» та в панелі."]
-    for n in reversed(news):
-        say(n)
-    if news:
-        log(f"розмова: Pocket AGI повідомив про {len(news)} подій")
+        d = json.loads(raw)
+    except ValueError:
+        return raw
+    if not isinstance(d, dict) or "results" not in d:
+        return raw[:1500]
+    show = lambda v: v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+    res = d["results"] if isinstance(d["results"], dict) else {"": d["results"]}
+    text = show(next(iter(res.values()))) if len(res) == 1 else "\n".join(f"{k}: {show(v)}" for k, v in res.items())
+    app = d.get("application")
+    if isinstance(app, dict) and app.get("archive"):
+        text += f"\nПрограма: {app['archive']}"
+    return "Результат: " + text[:3000]
+
+
+def _review():
+    if AGI not in sys.path:
+        sys.path.append(AGI)
+    import mission_review_v212
+    return mission_review_v212
+
+
+def plan_steps(rid):
+    """План місії людською мовою, по кроку в рядку. Порожньо, якщо плану немає або ядро інше."""
+    try:
+        plan = json.loads(core_rows("SELECT plan FROM missions WHERE answer_id=?", (rid,))[0]["plan"])
+        order = {t[0]: i for i, t in enumerate(plan["tasks"], 1)}
+        name = lambda m: f"результат кроку {order.get(m[1], m[1])}"
+        return [f"{i}. " + re.sub(r"\$(\w+)", name, x["operation"])
+                for i, x in enumerate(_review().description(plan), 1)]
+    except Exception:
+        return []
+
+
+def pending_plans():
+    """Плани, які чекають рішення власника. hash прив'язує рішення саме до цього плану."""
+    rows = core_rows("SELECT u.id, u.goal, u.created, m.spec, m.plan, m.inputs FROM user_answers u JOIN missions m "
+                     "ON m.answer_id=u.id WHERE u.status='awaiting_review' AND u.mode='MISSION' ORDER BY u.id DESC LIMIT 20")
+    out = []
+    for r in rows:
+        try:
+            mark = _review().fingerprint(r)
+        except Exception:
+            mark = ""                # невідома версія ядра: рішення лише в панелі
+        out.append({"id": r["id"], "goal": clean_goal(r["goal"]), "created": r["created"],
+                    "steps": plan_steps(r["id"]), "hash": mark})
+    return out
+
+
+def close_task(pid, row):
+    """Задача в Notion отримує те саме, чим закінчилась місія ядра."""
+    status = row["status"]
+    note = {"done": human_answer(row["answer"]),
+            "failed": f"Не вдалося: {(row['error'] or 'причина невідома')[:600]}",
+            "cancelled": "План відхилено, нічого не виконано. Щоб спробувати інакше, створи нову задачу з уточненням."}[status]
+    try:
+        page = call("GET", f"/v1/pages/{pid}")
+        now = (((page.get("properties") or {}).get("Статус") or {}).get("status") or {}).get("name", "")
+        if now == "Готово" and status != "done":
+            return                   # власник уже закрив її сам
+        set_task(pid, FINAL[status], f"Місія #{row['id']}. {note}")
+        log(f"задачу місії #{row['id']} закрито: {FINAL[status]}")
+    except ApiError as e:
+        if e.code in (401, 403):
+            raise
+        log(f"задачу місії #{row['id']} не оновлено: {e}")       # сторінку видалено тощо: не блокуємо решту
+
+
+def event_line(row):
+    answer = " ".join(human_answer(row["answer"]).split())
+    return EVENT_TEXT[row["status"]].format(
+        id=row["id"], goal=" ".join(clean_goal(row["goal"]).split())[:90], error=(row["error"] or "невідома")[:200],
+        answer=answer[:400] + ("…" if len(answer) > 400 else "")).strip()
+
+
+def events():
+    """Повідомляє власника про зміни в ядрі й закриває задачі в Notion.
+
+    Позначка «сказано» ставиться лише після доставки: без інтернету подія не губиться, а чекає наступного разу."""
+    rows = core_rows("SELECT id, status, goal, answer, error FROM user_answers ORDER BY id DESC LIMIT 200")
+    if not rows:
+        return 0
+    if not os.path.exists(EVENTS_STATE):
+        save_json(EVENTS_STATE, {str(r["id"]): r["status"] for r in rows})
+        return 0
+    seen, links = load_json(EVENTS_STATE), load_json(LINKS)
+    news = [r for r in reversed(rows) if seen.get(str(r["id"])) != r["status"]]
+    loud = [r for r in news if r["status"] in EVENT_TEXT]
+    lump = len(loud) > 4             # після довгої перерви — одне повідомлення, а не десяток
+    for r in news:
+        if r["status"] in FINAL and str(r["id"]) in links:
+            close_task(links[str(r["id"])], r)
+        if r["status"] in EVENT_TEXT and not lump:
+            say(event_line(r))
+        seen[str(r["id"])] = r["status"]
+        if not lump:
+            save_json(EVENTS_STATE, seen)
+    if lump:
+        lines = [event_line(r) for r in loud[-10:]]
+        say(f"Поки не було зв'язку, змінилось задач: {len(loud)}.\n" + "\n".join(x[:300] for x in lines))
+        save_json(EVENTS_STATE, seen)
+    if loud:
+        log(f"розмова: Pocket AGI повідомив про {len(loud)} подій")
+    return 0
+
+
+def reconcile():
+    """Раз на годину: задачі «В роботі», чию місію ядро вже завершило (пропущена подія або стара версія)."""
+    try:
+        if time.time() - os.path.getmtime(RECONCILE) < 3600:
+            return 0
+    except OSError:
+        pass
+    links = {v: k for k, v in load_json(LINKS).items()}
+    stuck = query_tasks({"and": [{"property": "Виконавець", "select": {"equals": "Pocket AGI"}},
+                                 {"property": "Статус", "status": {"equals": "В роботі"}}]}, 50)
+    for page in stuck:
+        found = re.findall(r"(?:request=|[Мм]ісі[яї] #)(\d+)", tl.full_text(call, page))
+        rid = links.get(page["id"]) or (found[-1] if found else None)
+        row = core_row(int(rid)) if rid else None
+        if row and row["status"] in FINAL:
+            close_task(page["id"], row)
+    save_json(RECONCILE, {})
     return 0
 
 
@@ -824,6 +1039,8 @@ def messenger():
             if reply:
                 to = ms.BOARD if room == ms.BOARD else next(p for p in ms.parties(room) if p != ME)
                 MSG.send(ME, to, reply[:ms.MAX_TEXT])
+                if to == "Власник":
+                    poke()
         MSG.mark(ME, room, fresh[-1]["id"])
         if call_me:
             return 0            # одна відповідь за прохід, щоб не тримати модель
@@ -848,7 +1065,7 @@ def social():
     lock = chat_lock()
     if lock is None:
         return 0
-    for step in (events, lambda: chat(locked=True), talk_close, messenger, initiative):
+    for step in (events, reconcile, lambda: chat(locked=True), talk_close, messenger, initiative):
         try:
             step()
         except ApiError:
@@ -862,7 +1079,7 @@ if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "say":
         sys.exit(say(" ".join(sys.argv[2:])))
-    fn = {"test": test, "pull": pull, "report": report, "chat": chat, "events": events,
+    fn = {"test": test, "pull": pull, "report": report, "chat": chat, "events": events, "reconcile": reconcile,
           "initiative": initiative, "social": social}.get(cmd)
     if not fn:
         print(__doc__)
@@ -875,6 +1092,11 @@ if __name__ == "__main__":
         log("помилка " + msg)
         sys.exit(1)
     except (urllib.error.URLError, OSError) as e:
+        if cmd == "report":          # демон уже позначив звіт зробленим — знімаємо позначку, хай повторить
+            try:
+                os.remove(os.path.join(DD, "run", "notion_last_report"))
+            except OSError:
+                pass
         print(f"Помилка {cmd}: немає зв'язку з Notion ({e.__class__.__name__})")
         log(f"помилка {cmd}: немає зв'язку з Notion")
         sys.exit(1)
