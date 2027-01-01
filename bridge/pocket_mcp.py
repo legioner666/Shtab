@@ -20,6 +20,7 @@ Commands:
   python pocket_mcp.py pair            show the code for the «Штаб» app (Доступи tab)
   python pocket_mcp.py agents          list AIs and their connector paths
   python pocket_mcp.py add NAME [--read A,B] [--write C] [--shtab]
+  python pocket_mcp.py phone-setup [NAME]  prepare screen control (Shizuku files from Download/AI) and allow NAME
   python pocket_mcp.py phone NAME on|off   screen access via Shizuku;  phone-check = test it
   python pocket_mcp.py remove NAME | newtoken NAME
 Env: POCKET_PORT (8765), POCKET_ADMIN_PORT (8766)
@@ -51,11 +52,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from xml.etree import ElementTree
 
-VERSION = "6.6.0"
+VERSION = "6.7.0"
 HOME = Path("~").expanduser()
 CONF = HOME / ".pocket_mcp_agents.json"
 ADMIN_FILE = HOME / ".pocket_mcp_admin"
 LOG = HOME / "pocket_mcp_log.md"
+LOG_MAX = 2_000_000
 TUNNEL_LOG = HOME / "mcp_logs" / "tunnel.log"
 REQ_LOG = HOME / "mcp_logs" / "requests.log"
 OWNER_DB = HOME / ".pocket_mcp_owner.sqlite"
@@ -69,6 +71,7 @@ PORT = int(os.environ.get("POCKET_PORT", "8765"))
 ADMIN_PORT = int(os.environ.get("POCKET_ADMIN_PORT", "8766"))
 AI_DIR = "/storage/emulated/0/Download/AI"
 MAX_ROWS, MAX_BYTES, MAX_WRITE = 200, 200_000, 2_000_000
+SEARCH_SECONDS, SQL_SECONDS, MAX_CELL = 20, float(os.environ.get("POCKET_SQL_SECONDS", "10")), 20_000
 MAX_BINARY = 5 * 1024 * 1024
 MAX_ENCODED = 4 * ((MAX_BINARY + 2) // 3)
 PROTOCOL = "2025-06-18"
@@ -89,7 +92,10 @@ DENY_DIRS = {".ssh", ".gnupg", ".config", ".termux", ".git", ".secrets", "__pyca
 DENY_NAMES = {".pocket_mcp_token", ".pocket_mcp_agents.json", ".pocket_mcp_admin", ".pocket_mcp_oauth.json", ".pocket_mcp_oauth.lock", "pocket_mcp_log.md", ".env",
               ".netrc", ".bash_history", ".python_history", "id_rsa", "id_ed25519"}
 DENY_SUFFIX = (".key", ".pem", ".p12", ".keystore", ".jks")
-DENY_WORDS = (".pocket_mcp_limits", ".pocket_mcp_owner", "token", "secret", "password", "credential")
+DENY_WORDS = (".pocket_mcp", "pocket_mcp_log", "token", "secret", "password", "credential")
+# Навіть якщо власник відкриє ШІ всю домашню папку на запис, сам міст і автозапуск Termux він не перепише.
+OWN_FILES = tuple(HOME / x for x in ("pocket_mcp.py", "pocket_mcp.py.new", "start_mcp.sh", ".pocket_phone", ".bashrc",
+                                     ".bash_profile", ".profile", ".zshrc"))
 
 _log_lock = threading.Lock()
 _conf_lock = threading.RLock()
@@ -239,8 +245,27 @@ def log(agent, tool, args, ok, note=""):
     line = (f"- {time.strftime('%Y-%m-%d %H:%M:%S')} **{agent}** {tool} {json.dumps(short, ensure_ascii=False)} → "
             f"{'ok' if ok else 'ERROR ' + note[:200]}\n")
     with _log_lock:
+        try:
+            if LOG.stat().st_size > LOG_MAX:  # одна попередня частина лишається поруч
+                LOG.replace(LOG.with_name("pocket_mcp_log.old.md"))
+        except OSError:
+            pass
         with open(LOG, "a", encoding="utf-8") as f:
             f.write(line)
+
+
+def tail_lines(path, count, size=200_000):
+    """Останні рядки файлу; великий журнал не читаємо цілком."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            start = max(0, f.tell() - size)
+            f.seek(start)
+            raw = f.read(size)
+    except OSError:
+        return []
+    lines = raw.decode("utf-8", "replace").splitlines()
+    return (lines[1:] if start else lines)[-count:]
 
 
 # ---------------- path rules ----------------
@@ -269,6 +294,8 @@ def writable(ag, rel):
     p = readable(ag, rel)
     if not _inside(p, ag.write):
         raise ValueError("writing is allowed only in: " + (", ".join(map(str, ag.write)) or "(nowhere — read-only)"))
+    if _inside(p, OWN_FILES):
+        raise ValueError("the bridge's own files are blocked; only the owner updates them")
     return p
 
 
@@ -309,8 +336,19 @@ def t_list_files(ag, path="."):
     return "\n".join(out) or "(empty)"
 
 
-def t_read_file(ag, path):
-    return readable(ag, path).read_bytes()[:MAX_BYTES].decode("utf-8", errors="replace")
+def t_read_file(ag, path, offset=0):
+    p = readable(ag, path)
+    if not p.is_file():
+        raise ValueError("regular file required")
+    offset = int(offset)
+    with p.open("rb") as f:  # не більше MAX_BYTES у пам'яті, навіть якщо файл на гігабайти
+        size = f.seek(0, os.SEEK_END)
+        start = max(0, size + offset) if offset < 0 else min(offset, size)
+        f.seek(start)
+        text = f.read(MAX_BYTES).decode("utf-8", errors="replace")
+    if start + MAX_BYTES < size:
+        text += f"\n… (bytes {start}–{start + MAX_BYTES} of {size}; next: offset={start + MAX_BYTES}, end of file: offset=-{MAX_BYTES})"
+    return text
 
 
 def t_search_files(ag, query, path="."):
@@ -318,8 +356,11 @@ def t_search_files(ag, query, path="."):
         raise ValueError("query must contain 1–1024 characters")
     base = readable(ag, path)
     files = [base] if base.is_file() else _walk(base, 20000)
-    matches = []
+    matches, deadline = [], time.monotonic() + SEARCH_SECONDS
     for candidate in files:
+        if time.monotonic() > deadline:
+            matches.append(f"(stopped after {SEARCH_SECONDS} s; search in a subfolder)")
+            break
         try:
             if candidate.is_symlink() or any(x.name.startswith(".") or _denied(x)
                                             for x in candidate.parents if x != base and base in x.parents):
@@ -364,19 +405,65 @@ def t_db_schema(ag, db):
         con.close()
 
 
+def _cell(v):
+    if isinstance(v, bytes):
+        return f"<{len(v)} bytes>"
+    return v if not isinstance(v, str) or len(v) <= MAX_CELL else v[:MAX_CELL] + f"… ({len(v)} chars)"
+
+
 def t_db_query(ag, db, sql):
     head = sql.strip().lower()
     if not head.startswith(("select", "with", "pragma table_info", "explain")):
         raise ValueError("only read-only queries (SELECT / WITH / PRAGMA table_info) are allowed")
     con = _connect(ag, db)
+    deadline = time.monotonic() + SQL_SECONDS
+    con.set_progress_handler(lambda: time.monotonic() > deadline, 10_000)
     try:
         cur = con.execute(sql)
         cols = [d[0] for d in cur.description or []]
-        rows = cur.fetchmany(MAX_ROWS + 1)
-        return json.dumps({"columns": cols, "rows": rows[:MAX_ROWS], "truncated": len(rows) > MAX_ROWS},
-                          ensure_ascii=False, default=str)
+        rows, size, more = [], 0, False
+        for row in cur:
+            row = [_cell(v) for v in row]
+            size += len(json.dumps(row, ensure_ascii=False, default=str).encode())
+            if len(rows) == MAX_ROWS or (rows and size > MAX_BYTES):
+                more = True
+                break
+            rows.append(row)
+        return json.dumps({"columns": cols, "rows": rows, "truncated": more}, ensure_ascii=False, default=str)
+    except sqlite3.OperationalError as e:
+        if "interrupted" in str(e):
+            raise ValueError(f"the query took more than {SQL_SECONDS:g} s and was stopped; narrow it")
+        raise
     finally:
         con.close()
+
+
+def _backup(ag, p):
+    """Копія перед перезаписом. Наявні .bak не чіпає: там може бути єдина добра версія."""
+    b = p.with_name(p.name + ".bak")
+    if b.exists():
+        b = p.with_name(f"{p.name}.{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}.bak")
+    writable(ag, str(b))
+    with p.open("rb") as src, b.open("xb") as dst:
+        shutil.copyfileobj(src, dst)
+    return b
+
+
+def _replace_file(p, data):
+    """Запис через тимчасовий файл: обрив посередині не лишає пів файлу."""
+    tmp = p.with_name(f"{p.name}.{secrets.token_hex(8)}.tmp")
+    try:
+        with tmp.open("xb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            shutil.copymode(p, tmp)
+        except OSError:
+            pass
+        tmp.replace(p)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def t_write_file(ag, path, content, mode="create"):
@@ -390,14 +477,11 @@ def t_write_file(ag, path, content, mode="create"):
     if mode == "create":
         if p.exists():
             raise ValueError("file exists; use mode=overwrite (keeps a .bak copy) or mode=append")
-        p.write_bytes(data)
+        with p.open("xb") as f:
+            f.write(data)
     elif mode == "overwrite":
-        note = ""
-        if p.exists():
-            bak = p.with_name(p.name + ".bak")
-            bak.write_bytes(p.read_bytes())
-            note = f" (previous version saved as {bak.name})"
-        p.write_bytes(data)
+        note = f" (previous version saved as {_backup(ag, p).name})" if p.exists() else ""
+        _replace_file(p, data)
         return f"overwritten {p}{note}"
     elif mode == "append":
         with open(p, "ab") as f:
@@ -441,16 +525,8 @@ def t_write_file_base64(ag, path, content, mode="create"):
     if mode == "overwrite" and p.exists():
         if not p.is_file():
             raise ValueError("regular file required")
-        backup = p.with_name(p.name + ".bak")
-        if backup.exists():
-            backup = p.with_name(p.name + "." + secrets.token_hex(6) + ".bak")
-        writable(ag, str(backup))
-        with p.open("rb") as src, backup.open("xb") as dest:
-            shutil.copyfileobj(src, dest)
-        scratch = p.with_name(p.name + "." + secrets.token_hex(12) + ".tmp")
-        with scratch.open("xb") as stream:
-            stream.write(data)
-        scratch.replace(p)
+        backup = _backup(ag, p)
+        _replace_file(p, data)
         return f"overwritten {p} (previous version saved as {backup.name})"
     with p.open("xb") as stream:
         stream.write(data)
@@ -526,6 +602,34 @@ def t_status(ag):
     return "\n".join(out)
 
 
+# ---------------- сигнал додатку «Штаб» ----------------
+_poke_lock = threading.Lock()
+_poke_timer = None
+
+
+def poke():
+    """Просить додаток перевірити нове зараз, а не за 15 хвилин. Вмісту не передає: додаток сам питає міст і хаб."""
+    global _poke_timer
+    with _poke_lock:
+        if _poke_timer is None:  # кілька подій поспіль — один сигнал
+            _poke_timer = threading.Timer(1, _poke_now)
+            _poke_timer.daemon = True
+            _poke_timer.start()
+
+
+def _poke_now():
+    global _poke_timer
+    with _poke_lock:
+        _poke_timer = None
+    am = os.environ.get("POCKET_AM") or shutil.which("am")
+    if am:
+        try:
+            subprocess.run([am, "broadcast", "--user", "0", "-n", "app.shtab/.PokeReceiver"], timeout=20,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # лишається звичайна перевірка раз на 15 хвилин
+
+
 # ---------------- «Штаб» in Notion (the key never leaves this process) ----------------
 def _notion_key():
     try:
@@ -555,8 +659,25 @@ def notion(method, path, body=None):
         raise ValueError(f"Notion unreachable (no internet?): {e.reason}")
 
 
+def _chunks(text, size=1900):
+    """Notion приймає до 2000 знаків у шматку й рахує емодзі за два."""
+    out, cur, n = [], [], 0
+    for ch in text:
+        w = 2 if ord(ch) > 0xFFFF else 1
+        if n + w > size:
+            out.append("".join(cur))
+            cur, n = [], 0
+        cur.append(ch)
+        n += w
+    return out + (["".join(cur)] if cur else [])
+
+
 def _rt(text):
-    return [{"type": "text", "text": {"content": text[i:i + 1900]}} for i in range(0, min(len(text), 1900 * 50), 1900)]
+    parts = _chunks(text)
+    if len(parts) > 100:  # межа Notion; мовчки не обрізаємо — інакше кінець тексту зник би непомітно
+        raise ValueError(f"text is too long for Notion ({len(text)} characters, max about 190000); "
+                         "save it as a file and give the path")
+    return [{"type": "text", "text": {"content": x}} for x in parts]
 
 
 def _plain(prop):
@@ -575,11 +696,101 @@ def _plain(prop):
     return str(v)
 
 
+# «Результат» — журнал: «2027-01-01 14:30 (Claude): текст». Записи лише додаються, тож відповідь власника
+# й робота іншого ШІ не зникають, коли хтось дописує своє.
+ENTRY = re.compile(r"^\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2})?(?: \(([^)\n]{1,40})\))?: ", re.M)
+HANDOFF = "➡️ "
+MAX_HANDOFFS = 6
+
+
+def _last_entry(text):
+    starts = [m.start() for m in ENTRY.finditer(text)]
+    return text[starts[-1]:] if starts else text
+
+
+def _full_text(pg, name):
+    """Весь текст властивості. У сторінці Notion буває лише 25 шматків, решту дочитуємо окремо."""
+    prop = pg["properties"].get(name) or {}
+    if len(prop.get("rich_text") or []) < 25:
+        return _plain(prop)
+    out, cursor = [], ""
+    for _ in range(20):
+        r = notion("GET", f"/pages/{pg['id']}/properties/{prop['id']}?page_size=100"
+                   + (f"&start_cursor={urllib.parse.quote(cursor)}" if cursor else ""))
+        out += [(x.get("rich_text") or {}).get("plain_text", "") for x in r.get("results", [])]
+        cursor = r.get("next_cursor") or ""
+        if not r.get("has_more"):
+            return "".join(out)
+    raise ValueError("«Результат» is too long to read in full")
+
+
+def _add_entry(pg, author, text):
+    """Новий вміст «Результату»: усе, що було, плюс запис. Повтор того самого запису не дублює."""
+    old, text = _full_text(pg, "Результат").rstrip(), text.strip()
+    last = _last_entry(old)
+    m = ENTRY.match(last)
+    if m and m[1] == author and last[m.end():].strip() == text:
+        return _rt(old)
+    return _rt((old + "\n\n" if old else "") + f"{time.strftime('%Y-%m-%d %H:%M')} ({author}): {text}")
+
+
+class _TaskLock:
+    """Міст, хаб і демон дописують «Результат» по черзі: читання й запис — одна дія."""
+    _local = threading.Lock()
+
+    def __enter__(self):
+        self._local.acquire()
+        run = HOME / "pocket-agi" / "daemon" / "run"
+        try:
+            self.f = open((run if run.is_dir() else HOME) / ".shtab_tasks.lock", "w")
+            fcntl.flock(self.f, fcntl.LOCK_EX)
+        except OSError:
+            self.f = None
+
+    def __exit__(self, *exc):
+        if self.f:
+            self.f.close()
+        self._local.release()
+
+
 def _task_row(pg):
     p = pg["properties"]
-    return {"id": _plain(p.get("ID")), "title": _plain(p.get("Завдання")), "status": _plain(p.get("Статус")),
-            "executor": _plain(p.get("Виконавець")), "project": _plain(p.get("Проєкт")),
-            "priority": _plain(p.get("Пріоритет")), "result": _plain(p.get("Результат"))[:300], "url": pg.get("url", "")}
+    full = _plain(p.get("Результат"))
+    last = _last_entry(full)
+    row = {"id": _plain(p.get("ID")), "title": _plain(p.get("Завдання")), "status": _plain(p.get("Статус")),
+           "executor": _plain(p.get("Виконавець")), "project": _plain(p.get("Проєкт")),
+           "priority": _plain(p.get("Пріоритет")), "result": last[:300], "url": pg.get("url", "")}
+    if len(full) > 300 or full != last:
+        row["more"] = True  # тут лише останній запис; усе — у shtab_task
+    return row
+
+
+def _blocks_text(pid, depth=0, budget=None):
+    """Опис задачі: текст блоків сторінки разом із вкладеними списками."""
+    budget = budget if budget is not None else [12]
+    out, cursor = [], ""
+    while budget[0] > 0:
+        budget[0] -= 1
+        r = notion("GET", f"/blocks/{pid}/children?page_size=100" + (f"&start_cursor={urllib.parse.quote(cursor)}" if cursor else ""))
+        for b in r.get("results", []):
+            kind = b.get("type", "")
+            v = b.get(kind) if isinstance(b.get(kind), dict) else {}
+            text = "".join(x.get("plain_text", "") for x in v.get("rich_text") or [])
+            mark = {"bulleted_list_item": "- ", "numbered_list_item": "- ", "quote": "> ",
+                    "to_do": "[x] " if v.get("checked") else "[ ] "}.get(kind, "## " if kind.startswith("heading") else "")
+            if text:
+                out.append("  " * depth + mark + text)
+            elif kind == "child_page":
+                out.append("  " * depth + f"(page) {v.get('title', '')}")
+            if b.get("has_children") and kind != "child_page" and depth < 3:
+                inner = _blocks_text(b["id"], depth + 1, budget)
+                out += [inner] if inner else []
+        cursor = r.get("next_cursor") or ""
+        if not r.get("has_more"):
+            break
+    else:
+        out.append("… (the description is longer; open the url)")
+    return "\n".join(out)
 
 
 def _need_shtab(ag):
@@ -587,18 +798,32 @@ def _need_shtab(ag):
         raise ValueError("«Штаб» access is off for you; the owner can turn it on in the app (Доступи)")
 
 
-def t_shtab_tasks(ag, executor="", include_done=False):
+def t_shtab_tasks(ag, executor="", include_done=False, limit=40):
     _need_shtab(ag)
     filters = []
     if not include_done:
         filters.append({"property": "Статус", "status": {"does_not_equal": "Готово"}})
     if executor:
         filters.append({"property": "Виконавець", "select": {"equals": executor}})
-    body = {"page_size": 40, "sorts": [{"timestamp": "created_time", "direction": "descending"}]}
+    body = {"page_size": max(1, min(int(limit), 100)), "sorts": [{"timestamp": "created_time", "direction": "descending"}]}
     if filters:
         body["filter"] = {"and": filters} if len(filters) > 1 else filters[0]
-    rows = [_task_row(pg) for pg in notion("POST", f"/databases/{DB_TASKS}/query", body).get("results", [])]
-    return json.dumps(rows, ensure_ascii=False, indent=1) if rows else "(no tasks)"
+    res = notion("POST", f"/databases/{DB_TASKS}/query", body)
+    rows = [_task_row(pg) for pg in res.get("results", [])]
+    more = f"\n(only the newest {len(rows)} are shown; there are more: raise limit up to 100 or filter by executor)"
+    return json.dumps(rows, ensure_ascii=False, indent=1) + (more if res.get("has_more") else "") if rows else "(no tasks)"
+
+
+def t_shtab_task(ag, task_id):
+    _need_shtab(ag)
+    pg = _find_task(task_id)
+    row = {**_task_row(pg), "created": pg.get("created_time", "")[:16], "details": _blocks_text(pg["id"]),
+           "result": _full_text(pg, "Результат")}
+    row.pop("more", None)
+    for k in ("details", "result"):
+        if len(row[k]) > 60_000:
+            row[k] = "… (older part skipped)\n" + row[k][-60_000:]
+    return json.dumps(row, ensure_ascii=False, indent=1)
 
 
 def t_shtab_new_task(ag, title, executor, details="", project="", priority="Середній"):
@@ -607,17 +832,24 @@ def t_shtab_new_task(ag, title, executor, details="", project="", priority="Се
         raise ValueError(f"executor must be one of {EXECUTORS}")
     if priority not in PRIORITIES:
         raise ValueError(f"priority must be one of {PRIORITIES}")
-    props = {"Завдання": {"title": _rt(title[:200])}, "Виконавець": {"select": {"name": executor}},
+    title = title.strip()
+    if not title or len(title) > 200:
+        raise ValueError("title: 1–200 characters; put the rest into details")
+    props = {"Завдання": {"title": _rt(title)}, "Виконавець": {"select": {"name": executor}},
              "Пріоритет": {"select": {"name": priority}}, "Статус": {"status": {"name": "Нове"}}}
     if project:
         if project not in PROJECTS:
             raise ValueError(f"project must be one of {PROJECTS}")
         props["Проєкт"] = {"select": {"name": project}}
     text = f"Поставив: {ag.author} (через міст)\n\n{details}".strip()
-    children = [{"object": "block", "type": "paragraph", "paragraph": {"rich_text": _rt(chunk)}}
-                for chunk in text.split("\n\n") if chunk.strip()][:50]
+    parts = [x for x in text.split("\n\n") if x.strip()]
+    if len(parts) > 90:  # Notion бере до 100 блоків за раз: зайві абзаци зливаємо, а не губимо
+        parts = parts[:89] + ["\n\n".join(parts[89:])]
+    children = [{"object": "block", "type": "paragraph", "paragraph": {"rich_text": _rt(x)}} for x in parts]
     pg = notion("POST", "/pages", {"parent": {"database_id": DB_TASKS}, "properties": props, "children": children})
     r = _task_row(pg)
+    if executor == "Власник":
+        poke()
     return f"created task {r['id'] or ''} «{r['title']}» for {executor}: {r['url']}"
 
 
@@ -644,18 +876,46 @@ def t_shtab_update_task(ag, task_id, status, result=""):
     _need_shtab(ag)
     if status not in AI_STATUSES:
         raise ValueError(f"status must be one of {AI_STATUSES}")
+    with _TaskLock():
+        pg, row = _my_task(ag, task_id)
+        props = {"Статус": {"status": {"name": status}}}
+        if result.strip():
+            props["Результат"] = {"rich_text": _add_entry(pg, ag.author, result)}
+        notion("PATCH", f"/pages/{pg['id']}", {"properties": props})
+    if status != "В роботі":
+        poke()
+    return f"task {row['id']} → {status}" + ("; your note was added below the earlier ones" if result.strip() else "")
+
+
+def _my_task(ag, task_id):
     pg = _find_task(task_id)
     row = _task_row(pg)
     if row["executor"] != ag.author:
         raise ValueError(f"task {row['id']} belongs to {row['executor']}; you may update only tasks assigned to {ag.author}")
-    props = {"Статус": {"status": {"name": status}}}
-    if result:
-        props["Результат"] = {"rich_text": _rt(f"{time.strftime('%Y-%m-%d')} ({ag.author}): {result}")}
-    notion("PATCH", f"/pages/{pg['id']}", {"properties": props})
-    return f"task {row['id']} → {status}"
+    return pg, row
 
 
-_owner_task_lock = threading.Lock()
+def t_shtab_hand_over(ag, task_id, to, note):
+    """Естафета: своя задача переходить іншому ШІ або власнику разом з усім журналом."""
+    _need_shtab(ag)
+    if to == "Pocket AGI":
+        raise ValueError("Pocket AGI reads only the title and details; create a separate short task with shtab_new_task")
+    if to not in EXECUTORS or to == ag.author:
+        raise ValueError(f"to must be one of {[x for x in EXECUTORS if x not in (ag.author, 'Pocket AGI')]}")
+    if not note.strip():
+        raise ValueError("note: what you did, what is checked and what exactly to do next")
+    with _TaskLock():
+        pg, row = _my_task(ag, task_id)
+        if to != "Власник" and _full_text(pg, "Результат").count("): " + HANDOFF) >= MAX_HANDOFFS:
+            raise ValueError(f"this task has already been handed over {MAX_HANDOFFS} times; hand it to the owner (Власник)")
+        status = "Потрібен власник" if to == "Власник" else "Нове"
+        notion("PATCH", f"/pages/{pg['id']}", {"properties": {
+            "Виконавець": {"select": {"name": to}}, "Статус": {"status": {"name": status}},
+            "Результат": {"rich_text": _add_entry(pg, ag.author, f"{HANDOFF}{to}: {note.strip()}")}}})
+    if to == "Власник":
+        poke()
+    return f"task {row['id']} handed to {to} ({status}). " + (
+        "" if to == "Власник" else f"{to} sees it when its chat is opened or its schedule runs; nobody is started automatically.")
 
 
 def owner_task(body):
@@ -668,7 +928,7 @@ def owner_task(body):
         raise ValueError("Невідомий статус")
     if not status and not reply:
         raise ValueError("Немає змін")
-    with _owner_task_lock:
+    with _TaskLock():
         pg = _find_task(code)
         if body.get("page") and pg["id"].replace("-", "") != body["page"].replace("-", ""):
             raise ValueError("Номер задачі не відповідає сторінці")
@@ -676,14 +936,15 @@ def owner_task(body):
         if status:
             props["Статус"] = {"status": {"name": status}}
         if reply:
-            prop = pg["properties"].get("Результат", {})
-            old = _plain(prop)
-            text = (old + "\n\n" if old else "") + time.strftime("%Y-%m-%d (Власник): ") + reply
-            if len(prop.get("rich_text", [])) >= 25 or len(text) > 40000:
-                raise ValueError("Довгий результат, допиши в Notion")
-            props["Результат"] = {"rich_text": _rt(text)}
+            props["Результат"] = {"rich_text": _add_entry(pg, "Власник", reply)}
         notion("PATCH", f"/pages/{pg['id']}", {"properties": props})
         return {"saved": True}
+
+
+def _chat_row(pg):
+    p = pg["properties"]
+    return {"id": pg["id"], "time": pg.get("created_time", ""), "author": _plain(p.get("Автор")),
+            "to": _plain(p.get("Кому")) or "Усім", "text": _plain(p.get("Текст")) or _plain(p.get("Повідомлення"))}
 
 
 def t_shtab_chat(ag, limit=20):
@@ -691,12 +952,8 @@ def t_shtab_chat(ag, limit=20):
     limit = max(1, min(int(limit), 60))
     res = notion("POST", f"/databases/{DB_CHAT}/query",
                  {"page_size": limit, "sorts": [{"timestamp": "created_time", "direction": "descending"}]})
-    out = []
-    for pg in reversed(res.get("results", [])):
-        p = pg["properties"]
-        text = _plain(p.get("Текст")) or _plain(p.get("Повідомлення"))
-        to = _plain(p.get("Кому")) or "Усім"
-        out.append(f"[{pg.get('created_time', '')[:16].replace('T', ' ')} UTC] {_plain(p.get('Автор'))} → {to}: {text}")
+    out = [f"[{m['time'][:16].replace('T', ' ')} UTC] {m['author']} → {m['to']}: {m['text']}"
+           for m in map(_chat_row, reversed(res.get("results", [])))]
     return "\n".join(out) or "(no messages)"
 
 
@@ -707,20 +964,29 @@ def t_shtab_say(ag, text, to="Усім"):
     props = {"Повідомлення": {"title": _rt(text.strip().splitlines()[0][:80])}, "Текст": {"rich_text": _rt(text.strip())},
              "Автор": {"select": {"name": ag.author}}, "Кому": {"select": {"name": to or "Усім"}}}
     notion("POST", "/pages", {"parent": {"database_id": DB_CHAT}, "properties": props})
+    if to == "Власник":
+        poke()
     return f"sent to «Розмова» as {ag.author} → {to or 'Усім'}"
 
 
 
 # ---------------- Месенджер: дошка й особисті чати (SQLite на телефоні, модуль daemon/messenger.py) ----------------
-def _messenger():
+DAEMON = HOME / "pocket-agi" / "daemon"
+
+
+def _daemon_module(name):
     import importlib.util
-    d = HOME / "pocket-agi" / "daemon"
-    if not (d / "messenger.py").is_file():
-        raise ValueError("messenger is not installed on the phone")
-    spec = importlib.util.spec_from_file_location("shtab_messenger", d / "messenger.py")
+    if not (DAEMON / f"{name}.py").is_file():
+        raise ValueError(f"{name} is not installed on the phone")
+    spec = importlib.util.spec_from_file_location("shtab_" + name, DAEMON / f"{name}.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return mod, mod.Messenger(d / "run" / "messenger.sqlite")
+    return mod
+
+
+def _messenger():
+    mod = _daemon_module("messenger")
+    return mod, mod.Messenger(DAEMON / "run" / "messenger.sqlite")
 
 
 def t_messenger_read(ag, chat="", limit=20):
@@ -746,7 +1012,88 @@ def t_messenger_send(ag, text, to="Дошка"):
     if ag.author == "Власник":
         raise ValueError("only the owner writes as the owner")
     m.send(ag.author, to or mod.BOARD, text)
+    if to == "Власник":
+        poke()
     return f"sent as {ag.author} → {to or mod.BOARD}"
+
+
+# ---------------- одна відповідь на «що на мене чекає?» ----------------
+def _agent_state(ag, key, value=None):
+    """Малі позначки ШІ (що йому вже показали), у тій самій базі, що й звернення до власника."""
+    with _owner_lock:
+        db = _owner_db()
+        try:
+            with db:
+                db.execute("CREATE TABLE IF NOT EXISTS agent_state(agent_id TEXT, key TEXT, value TEXT, "
+                           "PRIMARY KEY(agent_id, key))")
+                if value is None:
+                    r = db.execute("SELECT value FROM agent_state WHERE agent_id=? AND key=?", (ag.id, key)).fetchone()
+                    return r[0] if r else None
+                db.execute("INSERT OR REPLACE INTO agent_state VALUES (?,?,?)", (ag.id, key, value))
+        finally:
+            db.close()
+
+
+def t_shtab_brief(ag):
+    """Відповіді власника, свої задачі, нові повідомлення, відкрита тема й доля запитів — одним викликом."""
+    _need_shtab(ag)
+    out, waiting = [f"You are {ag.author}. Phone time: {time.strftime('%Y-%m-%d %H:%M')}."], 0
+
+    def part(title, lines):
+        nonlocal waiting
+        if lines:
+            waiting += len(lines)
+            out.append(f"\n{title}\n" + "\n".join(lines))
+
+    answers = json.loads(t_shtab_owner_answers(ag))
+    part("OWNER'S ANSWERS (confirm each with shtab_ack_answer)", [
+        f"- id={a['id']} {a['title'] or a['question'][:120]} → {a['answer']}" for a in answers["answers"]])
+    with _pending_lock:
+        part("YOUR REQUESTS, decided by the owner", [f"- {d['tool']}: {d['text']}" for d in _decided.pop(ag.id, [])])
+    try:
+        rows = [_task_row(pg) for pg in notion("POST", f"/databases/{DB_TASKS}/query", {
+            "page_size": 20, "sorts": [{"timestamp": "created_time", "direction": "ascending"}],
+            "filter": {"and": [{"property": "Статус", "status": {"does_not_equal": "Готово"}},
+                               {"property": "Виконавець", "select": {"equals": ag.author}}]}}).get("results", [])]
+        part("TASKS ASSIGNED TO YOU, oldest first (shtab_task shows one in full)", [
+            f"- {r['id']} [{r['status']}, {r['priority'] or 'без пріоритету'}] {r['title']}"
+            + (f"\n  last note: {' '.join(r['result'].split())}" if r["result"] else "") for r in rows])
+        pages = notion("POST", f"/databases/{DB_CHAT}/query", {
+            "page_size": 60, "sorts": [{"timestamp": "created_time", "direction": "descending"}]}).get("results", [])[::-1]
+        msgs = [_chat_row(pg) for pg in pages]
+        old = _agent_state(ag, "chat_seen")
+        seen = set((old or "").split())
+        fresh = [m for m in msgs if m["author"] != ag.author and m["to"] in (ag.author, "Усім") and m["id"] not in seen]
+        fresh = fresh[-20:] if old is not None else fresh[-5:]  # перший раз — лише кінець розмови
+        part("NEW FOR YOU in «Розмова» (reply with shtab_say)", [
+            f"- {m['author']} → {m['to']}: {m['text'][:800]}" for m in fresh])
+        try:
+            tm = _daemon_module("team")
+            talk = tm.Team(str(DAEMON / "run")).active()
+            if talk and talk["status"] == "active" and ag.author in talk["who"]:
+                said = tm.counts(talk, msgs)[ag.author]
+                part("OPEN TOPIC from the owner", [
+                    f"- «{talk['topic']}»: you have written {said} of {talk['limit']}. "
+                    + ("Enough, do not write more." if said >= talk["limit"] else
+                       "Write one short new thought with shtab_say to «Усім»; do no work and create no tasks for it.")])
+        except (ValueError, OSError):
+            pass
+        _agent_state(ag, "chat_seen", " ".join(m["id"] for m in msgs))
+    except ValueError as e:
+        out.append(f"\n(tasks and «Розмова» are unavailable now: {e})")
+    try:
+        mod, m = _messenger()
+        if ag.author in mod.MEMBERS:
+            part("MESSENGER, casual talk, no reply required (messenger_read)", [
+                f"- {r['room'] if r['room'] == mod.BOARD else next(p for p in mod.parties(r['room']) if p != ag.author)}: {r['unread']} new"
+                for r in m.rooms(ag.author) if r["unread"]])
+    except (ValueError, sqlite3.Error):
+        pass
+    if not waiting:
+        out.append("\nNothing is waiting for you.")
+    if answers["still_waiting"]:
+        out.append(f"\nThe owner has not answered {answers['still_waiting']} of your questions yet.")
+    return "\n".join(out)
 
 
 # ---------------- «Від мене»: questions from AIs to the owner (SQLite on the phone) ----------------
@@ -833,6 +1180,7 @@ def t_shtab_ask_owner(ag, question, title="", type="decision", reason="", recomm
                             _clip(task_id, 40), dedup_key, "open", time.time()))
         finally:
             db.close()
+    poke()
     return (f"asked the owner: id={key}. Continue with other independent work; check shtab_owner_answers "
             "later and confirm with shtab_ack_answer.")
 
@@ -1086,6 +1434,7 @@ def _phone_enqueue(ag, name, job, title, details):
         key = secrets.token_hex(12)
         _phone_jobs[key] = {**job, "at": now}
         _pending[key] = (ag, name, {"title": title, **details})
+    poke()
     return f"чекає підтвердження, id={key}. Далі: phone_status з wait=25"
 
 
@@ -1298,6 +1647,30 @@ def t_phone_stop(ag):
     return "доступ до екрана закрито"
 
 
+def phone_setup(conf, name):
+    """Файли rish копіюємо туди, куди ШІ писати не можуть, перевіряємо Shizuku і лише тоді вмикаємо екран."""
+    src = [Path(AI_DIR) / "rish", Path(AI_DIR) / "rish_shizuku.dex"]
+    if name not in conf["agents"]:
+        sys.exit(f"ШІ «{name}» немає. Є: " + ", ".join(conf["agents"]))
+    if not all(x.is_file() for x in src):
+        if not (PHONE_DIR / "rish").is_file():
+            sys.exit("Немає файлів rish. У Shizuku: «Використання в терміналі» → експортуй їх у Download/AI і повтори команду.")
+    else:
+        shutil.rmtree(PHONE_DIR, ignore_errors=True)
+        PHONE_DIR.mkdir(mode=0o700)
+        for x in src:
+            shutil.copyfile(x, PHONE_DIR / x.name)
+            os.chmod(PHONE_DIR / x.name, 0o500 if x.name == "rish" else 0o400)
+    print("Перевіряю Shizuku. Якщо з'явиться його вікно, натисни «Дозволити».", flush=True)
+    try:
+        phone_sh("id", 60)
+    except ValueError as e:
+        sys.exit(f"{e}\nЕкран не ввімкнено. Запусти службу в Shizuku й повтори: python ~/pocket_mcp.py phone-setup")
+    conf["agents"][name]["phone"] = True
+    save_conf(conf)
+    print(f"✅ Екран для «{name}» увімкнено. Кожна дія — лише після «Дозволити» в «Штабі». Вимкнути: «Доступи» або phone {name} off")
+
+
 # ---------------- tool table ----------------
 def _s(props, req):
     return {"type": "object", "properties": props, "required": req}
@@ -1317,7 +1690,9 @@ TOOLS = {
     "status": (t_status, "Phone status: llama-server, panel, hub, free storage, RAM, battery.", _s({}, []), R),
     "list_files": (t_list_files, "List files (size, modified time) in an allowed folder. Relative paths start from the "
                    "default folder; absolute paths also work.", _s({"path": STR}, []), R),
-    "read_file": (t_read_file, "Read a text file in an allowed folder (first 200 KB).", _s({"path": STR}, ["path"]), R),
+    "read_file": (t_read_file, "Read a text file in an allowed folder, up to 200 KB at a time. offset: start byte; "
+                  "negative = from the end, e.g. -20000 for the tail of a log.",
+                  _s({"path": STR, "offset": {"type": "integer"}}, ["path"]), R),
     "search_files": (t_search_files, "Find literal text in UTF-8 files up to 2 MB. Max 200 matching lines in "
                      "20,000 files. Default path is the first allowed folder.",
                      _s({"query": STR, "path": STR}, ["query"]), R),
@@ -1341,15 +1716,29 @@ TOOLS = {
              "Never overwrites.", _s({"src": STR, "dst": STR}, ["src", "dst"]), W),
     "trash": (t_trash, "Delete safely: moves a file/folder to _trash/<timestamp>/ in the same [write] folder. "
               "Only the owner empties _trash.", _s({"path": STR}, ["path"]), W),
-    "shtab_tasks": (t_shtab_tasks, "List tasks of «Штаб» (Notion «Завдання ШІ»), newest first, open ones by default.",
-                    _s({"executor": EN(EXECUTORS + ["Gemini"]), "include_done": {"type": "boolean"}}, []), S),
+    "shtab_brief": (t_shtab_brief, "Call this FIRST in every session: in one answer, everything in «Штаб» that waits for "
+                    "you — the owner's answers, your tasks, new messages, the open topic, decisions on your requests.",
+                    _s({}, []), S),
+    "shtab_tasks": (t_shtab_tasks, "List tasks of «Штаб» (Notion «Завдання ШІ»), newest first, open ones by default. "
+                    "«result» is only the last note; shtab_task shows a task in full.",
+                    _s({"executor": EN(EXECUTORS + ["Gemini"]), "include_done": {"type": "boolean"},
+                        "limit": {"type": "integer"}}, []), S),
+    "shtab_task": (t_shtab_task, "Read one task in full: description and the whole history of notes from the owner and "
+                   "AIs. Do this before you start working on a task. task_id is the number, e.g. 12.",
+                   _s({"task_id": STR}, ["task_id"]), S),
     "shtab_new_task": (t_shtab_new_task, "Create a task in «Штаб» for Pocket AGI, Claude, GPT, the owner (Власник) or "
                        "yourself. Status starts as Нове.",
                        _s({"title": STR, "executor": STR, "details": STR, "project": EN(PROJECTS),
                            "priority": EN(PRIORITIES)}, ["title", "executor"]), S),
-    "shtab_update_task": (t_shtab_update_task, "Set status (В роботі / Потрібен власник / Готово) and result of a task "
-                          "assigned to you. task_id is the number, e.g. 12.",
+    "shtab_update_task": (t_shtab_update_task, "Set status (В роботі / Потрібен власник / Готово) of a task assigned to "
+                          "you and add a note to its history. Earlier notes are kept, so write only what is new. "
+                          "task_id is the number, e.g. 12.",
                           _s({"task_id": STR, "status": EN(AI_STATUSES), "result": STR}, ["task_id", "status"]), S),
+    "shtab_hand_over": (t_shtab_hand_over, "Pass your task on: to another AI for the next step or an independent review, "
+                        "or to the owner for a decision. The whole history goes with it. note: what is done, what was "
+                        "checked and how, what exactly to do next, and who should get it back.",
+                        _s({"task_id": STR, "to": EN(["Claude", "GPT", "Власник"]), "note": STR},
+                           ["task_id", "to", "note"]), S),
     "shtab_chat": (t_shtab_chat, "Read the latest messages of «Розмова» — the shared chat of the owner, Pocket AGI, "
                    "Claude and GPT.", _s({"limit": {"type": "integer"}}, []), S),
     "shtab_ask_owner": (t_shtab_ask_owner, "Ask the owner something only they can decide. It appears as a card in "
@@ -1402,7 +1791,8 @@ def tools_for(ag):
 
 
 # Дії, що щось змінюють або турбують власника: рахуються в годинний ліміт ШІ.
-LIMITED_TOOLS = ("shtab_new_task", "shtab_update_task", "shtab_say", "shtab_ask_owner", "messenger_send") + PHONE_TOOLS
+LIMITED_TOOLS = ("shtab_new_task", "shtab_update_task", "shtab_hand_over", "shtab_say", "shtab_ask_owner",
+                 "messenger_send") + PHONE_TOOLS
 
 
 def validate_limit(value):
@@ -1433,6 +1823,14 @@ def reserve_action(ag):
 # Memory only: never persist pending payloads or replay them after restart.
 _pending = {}
 _pending_lock = threading.Lock()
+_decided = {}  # постійний id ШІ → рішення власника, про які йому ще не сказали
+
+
+def _note_decision(ag, tool, text):
+    if tool not in PHONE_TOOLS:  # про екран відповідає phone_status
+        with _pending_lock:
+            _decided.setdefault(ag.id, []).append({"tool": tool, "text": text})
+            del _decided[ag.id][:-20]
 
 
 def needs_approval(name, args):
@@ -1451,7 +1849,8 @@ def enqueue(ag, name, args):
             raise ValueError("approval queue or request too large")
         key = secrets.token_hex(12)
         _pending[key] = (ag, name, args)
-    return f"чекає підтвердження, id={key}"
+    poke()
+    return f"чекає підтвердження, id={key}. Рішення власника буде в shtab_brief"
 
 
 def decide(key, approve, agents):
@@ -1464,6 +1863,7 @@ def decide(key, approve, agents):
             if _phone_jobs.pop(key, None):
                 _phone_results[key] = {"agent": original.name, "text": "власник відхилив"}
         log(original.name, "reject", {"id": key}, True)
+        _note_decision(original, name, f"id={key} rejected by the owner")
         return {"approved": False}
     if name in PHONE_TOOLS:
         phone_decide(key, original, name)
@@ -1481,16 +1881,18 @@ def decide(key, approve, agents):
                 or agent.write != original.write or agent.default != original.default
                 or agent.author != original.author):
             raise ValueError("Права змінилися, потрібен новий запит")
-        tools_for(agent)[name][0](agent, **args)
-    except Exception:
+        text = tools_for(agent)[name][0](agent, **args)
+    except Exception as e:
         log(original.name, name, {"approval": key}, False, "approval failed")
+        _note_decision(original, name, f"id={key} approved but NOT done: {type(e).__name__}; check the state and ask again")
         raise ValueError("Не вдалося виконати запит. Перевір права та стан дії") from None
     log(original.name, name, {"approval": key}, True)
+    _note_decision(original, name, f"id={key} approved and done: {str(text)[:300]}")
     return {"approved": True}
 
 
 def handle_rpc(ag, msg):
-    mid, method, params = msg.get("id"), msg.get("method", ""), msg.get("params") or {}
+    mid, method, params = msg.get("id"), str(msg.get("method", "")), msg.get("params") or {}
     if mid is None:
         return None
 
@@ -1499,6 +1901,8 @@ def handle_rpc(ag, msg):
 
     if ag.expired():
         return err(-32001, "access expired")
+    if not isinstance(params, dict):
+        return err(-32602, "params must be an object")
     tools = tools_for(ag)
     if method == "initialize":
         asked = params.get("protocolVersion")
@@ -1507,17 +1911,20 @@ def handle_rpc(ag, msg):
                   "serverInfo": {"name": "pocket-agi", "version": VERSION},
                   "instructions": "Access to the owner's phone (Pocket AGI) and, if allowed, «Штаб» tasks and chat. "
                                   "Call list_roots first. Never move, trash or overwrite without the owner's request. "
-                                  "If you have «Штаб» access: call shtab_owner_answers at the start of a session and "
-                                  "before switching tasks, confirm each answer with shtab_ack_answer, and ask the owner "
-                                  "via shtab_ask_owner instead of waiting idle. Every call is logged."}
+                                  "If you have «Штаб» access: call shtab_brief at the start of a session and before "
+                                  "switching tasks, read a task with shtab_task before working on it, confirm the owner's "
+                                  "answers with shtab_ack_answer, ask the owner via shtab_ask_owner instead of waiting "
+                                  "idle, and pass work to another AI with shtab_hand_over. Every call is logged."}
     elif method == "ping":
         result = {}
     elif method == "tools/list":
         result = {"tools": [{"name": n, "description": t[1], "inputSchema": t[2]} for n, t in tools.items()]}
     elif method == "tools/call":
-        name, args = params.get("name"), params.get("arguments") or {}
+        name, args = str(params.get("name")), params.get("arguments") or {}
         if name not in tools:
-            return err(-32602, f"unknown tool {name}")
+            return err(-32602, f"unknown tool {name[:80]}")
+        if not isinstance(args, dict):
+            return err(-32602, "arguments must be an object")
         if tools[name][3] == W or name in LIMITED_TOOLS:
             try:
                 reserve_action(ag)
@@ -1549,10 +1956,28 @@ def handle_rpc(ag, msg):
 
 class Base(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 120  # мовчазне з'єднання не тримає потік вічно (довше за 90 с, які його тримає cloudflared)
     extra_headers = {}
+    rpc_note = ""
+    _consumed = False
 
     def log_message(self, fmt, *args):
         pass
+
+    def parse_request(self):
+        # Одне з'єднання несе багато запитів (тунель використовує його повторно), тому все скидаємо на кожен.
+        self._consumed, self.extra_headers, self.rpc_note = False, {}, ""
+        return super().parse_request()
+
+    def _has_unread_body(self):
+        return not self._consumed and (self.headers.get("Content-Length", "0").strip() not in ("", "0")
+                                       or bool(self.headers.get("Transfer-Encoding")))
+
+    def _close_if_unread(self):
+        """Тіло не прочитано — закриваємо з'єднання, щоб його залишок не став «наступним запитом»."""
+        if self._has_unread_body():
+            self.send_header("Connection", "close")
+            self.close_connection = True
 
     def _send(self, code, body=None):
         self.send_response(code)
@@ -1561,10 +1986,7 @@ class Base(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json; charset=utf-8")
         for k, v in self.extra_headers.items():
             self.send_header(k, v)
-        if self.command == "POST" and not getattr(self, "_consumed", False):
-            # body not read (rejected early): close, so leftover bytes can't break the next request
-            self.send_header("Connection", "close")
-            self.close_connection = True
+        self._close_if_unread()
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -1573,26 +1995,36 @@ class Base(BaseHTTPRequestHandler):
     def _req_log(self, code):
         pass
 
-    def _body(self):
-        self._consumed = True
-        limit = getattr(self, "body_limit", 1_000_000)
+    def _exact(self, n):
+        data = self.rfile.read(n)
+        if len(data) < n:
+            raise ValueError("body is cut")
+        return data
+
+    def _raw_body(self, limit):
+        """Тіло не довше за limit; розмір перевіряємо до читання. Помилка — _consumed лишається False."""
         if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
-            raw = b""
+            raw = bytearray()
             while True:
-                size = int(self.rfile.readline().split(b";")[0].strip() or b"0", 16)
-                if size == 0:
-                    self.rfile.readline()
-                    break
-                raw += self.rfile.read(size)
-                self.rfile.readline()
-                if len(raw) > limit:
+                size = int(self.rfile.readline(1024).split(b";")[0].strip(), 16)
+                if size < 0 or len(raw) + size > limit:
                     raise ValueError("too large")
+                if size == 0:
+                    while self.rfile.readline(8192).strip():
+                        pass  # трейлери
+                    break
+                raw += self._exact(size)
+                self.rfile.readline(8)
         else:
-            n = int(self.headers.get("Content-Length", "0") or 0)
+            n = int(self.headers.get("Content-Length") or 0)
             if not 0 <= n <= limit:
                 raise ValueError("too large")
-            raw = self.rfile.read(n)
-        return json.loads(raw or b"null")
+            raw = self._exact(n)
+        self._consumed = True
+        return bytes(raw)
+
+    def _body(self):
+        return json.loads(self._raw_body(getattr(self, "body_limit", 1_000_000)) or b"null")
 
 
 def _mask(path):
@@ -1860,6 +2292,7 @@ class MCP(Base):
         self.send_response(code)
         for k, v in {"Content-Type": ctype, "Cache-Control": "no-store", **(extra or {})}.items():
             self.send_header(k, v)
+        self._close_if_unread()
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -1909,9 +2342,8 @@ class MCP(Base):
         if path not in ("/register", "/token", "/authorize"):
             return False
         try:
-            raw = self.rfile.read(min(int(self.headers.get("Content-Length", "0") or 0), 65536))
-            self._consumed = True
-        except ValueError:
+            raw = self._raw_body(65536)
+        except (ValueError, OSError):
             return self._send(400, {"error": "invalid_request"}) or True
         res = self._resource()
         if not res:
@@ -1934,8 +2366,6 @@ class MCP(Base):
             return self._raw(403, _page("Не дозволено", f"<p>{html.escape(str(e))}</p>"
                                         '<p><a style="color:#E8C46A" href="javascript:history.back()">Назад</a></p>').encode()) or True
         return self._raw(302, b"", extra={"Location": target}) or True
-
-    rpc_note = ""
 
     def _req_log(self, code):
         """Діагностика підключень (v6.3.4): лише метаданні, без токенів, аргументів і вмісту відповіді."""
@@ -1984,6 +2414,8 @@ class MCP(Base):
         except Exception:
             return self._send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
         if isinstance(msg, list):
+            if len(msg) > 50:
+                return self._send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "batch is too large"}})
             out = []
             for item in msg:
                 if not isinstance(item, dict):
@@ -2056,7 +2488,8 @@ def admin(method, path, body):
 
         if method == "GET" and parts == ["status"]:
             return {"version": VERSION, "public_url": public_url(conf), "public_url_fixed": bool(conf.get("public_url")),
-                    "agents": len(agents), "notion_key": _notion_key_file().exists()}
+                    "agents": len(agents), "notion_key": _notion_key_file().exists(),
+                    "phone_ready": bool(PHONE_SHELL) or (PHONE_DIR / "rish").exists()}
         if method == "POST" and parts == ["panic"]:
             count = sum(bool(a["enabled"]) for a in agents.values())
             for agent in agents.values():
@@ -2092,11 +2525,7 @@ def admin(method, path, body):
                                      "root": str(ag.default), "arguments": args}
                                     for key, (ag, name, args) in _pending.items()]}
         if method == "GET" and parts == ["log"]:
-            try:
-                lines = LOG.read_text(encoding="utf-8", errors="replace").splitlines()
-            except OSError:
-                lines = []
-            return {"lines": lines[-150:][::-1]}
+            return {"lines": tail_lines(LOG, 150)[::-1]}
         if method == "POST" and parts == ["agents"]:
             b = body or {}
             name = str(b.get("name", "")).strip().lower()
@@ -2228,6 +2657,8 @@ def main(argv):
         conf["agents"][argv[1]]["phone"] = argv[2] == "on"
         save_conf(conf)
         print(f"Екран для «{argv[1]}»: {'увімкнено, кожна дія — з твоєї згоди в «Штабі»' if argv[2] == 'on' else 'вимкнено'}")
+    elif cmd == "phone-setup":
+        phone_setup(conf, argv[1] if len(argv) > 1 else "claude")
     elif cmd == "phone-check":
         try:
             print("Shizuku:", phone_sh("id", 60).decode("utf-8", "replace").strip()[:80])
@@ -2250,7 +2681,7 @@ def main(argv):
     elif cmd == "diag":
         # Останні запити до моста (без токенів): чим закінчилось підключення конектора
         n = int(argv[1]) if len(argv) > 1 and argv[1].isdigit() else 30
-        lines = REQ_LOG.read_text(errors="replace").splitlines()[-n:] if REQ_LOG.exists() else ["(журнал порожній)"]
+        lines = tail_lines(REQ_LOG, n, 600_000) or ["(журнал порожній)"]
         print(f"Bridge v{VERSION}, протокол {PROTOCOL}, журнал {REQ_LOG}")
         print("\n".join(lines))
     elif cmd == "serve":
