@@ -8,6 +8,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
@@ -52,11 +53,13 @@ fun askState(status: String, fetched: Boolean = false): Pair<String, Color> = wh
     else -> "🟡 Чекає твоєї відповіді" to Yellow
 }
 
-private fun toolLabel(tool: String) = when (tool) {
+internal fun toolLabel(tool: String) = when (tool) {
     "write_file", "write_file_base64" -> "Перезапис файлу"
     "move" -> "Переміщення"
     "trash" -> "Видалення в кошик"
     "shtab_new_task" -> "Нова задача"
+    "phone_start" -> "Бачити екран телефона"
+    "phone_act" -> "Одна дія на екрані телефона"
     else -> tool
 }
 
@@ -85,90 +88,53 @@ private fun snoozeChoices(): List<Pair<String, Long>> {
 
 private fun priorityRank(p: String) = when (p) { "high" -> 0; "low" -> 2; else -> 1 }
 
-/** Скільки зараз чекає власника: звернення, підтвердження і задачі «Потрібен власник». */
-suspend fun inboxCount(hub: Hub, bridge: Bridge): Int {
-    var n = 0
-    if (bridge.code.isNotBlank()) runCatching { n += bridge.inbox().second.open }
-    if (hub.token.isNotBlank()) runCatching { n += hub.tasks().count { it.status == "Потрібен власник" } }
-    return n
-}
-
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun InboxScreen(hub: Hub, bridge: Bridge, snack: SnackbarHostState, openChat: () -> Unit, onCount: (Int) -> Unit) {
-    val scope = rememberCoroutineScope()
+fun InboxScreen(live: Live, ui: Ui, openChat: () -> Unit, openPanel: () -> Unit, openTask: (String) -> Unit) {
+    val bridge = live.bridge
     var filter by rememberSaveable { mutableStateOf("Очікують") }
-    var asks by remember { mutableStateOf<List<OwnerAsk>>(emptyList()) }
-    var counts by remember { mutableStateOf(InboxCounts(0, 0, 0, 0)) }
-    var approvals by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
-    var ownerTasks by remember { mutableStateOf<List<Task>>(emptyList()) }
-    var chatToMe by remember { mutableStateOf(0) }
-    var errors by remember { mutableStateOf<List<String>>(emptyList()) }
-    var loading by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf<String?>(null) }
     var replying by remember { mutableStateOf<OwnerAsk?>(null) }
-    var openedTask by remember { mutableStateOf<Task?>(null) }
-
-    fun load() = scope.launch {
-        loading = true
-        val errs = mutableListOf<String>()
-        if (bridge.code.isNotBlank()) {
-            try { val (a, c) = bridge.inbox(); asks = a; counts = c } catch (e: Exception) { errs += "Міст: ${e.message}" }
-            try { approvals = bridge.approvals() } catch (_: Exception) { approvals = emptyList() }
-        }
-        if (hub.token.isNotBlank()) {
-            try { ownerTasks = hub.tasks().filter { it.status == "Потрібен власник" } } catch (e: Exception) { errs += "Задачі: ${e.message}" }
-            try {
-                val dayAgo = System.currentTimeMillis() - 86_400_000
-                val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }
-                chatToMe = hub.chat().count { m ->
-                    m.to == "Власник" && (runCatching { fmt.parse(m.time.take(19))!!.time >= dayAgo }.getOrDefault(false))
-                }
-            } catch (_: Exception) { chatToMe = 0 }
-        }
-        errors = errs
-        onCount(asks.count { it.status == "open" } + approvals.size + ownerTasks.size)
-        loading = false
-    }
 
     fun act(id: String, done: String, block: suspend () -> Unit) {
         if (busy != null) return
         busy = id
-        scope.launch {
-            try { block(); snack.showSnackbar(done) } catch (e: Exception) { snack.showSnackbar(e.message ?: "Помилка") }
+        ui.scope.launch {
+            val why = trouble(block)
             busy = null
-            load()
+            live.refresh(Live.Part.INBOX)
+            ui.say(why ?: done)
         }
     }
 
-    LaunchedEffect(Unit) {
-        while (true) { load(); kotlinx.coroutines.delay(30_000) }
-    }
-
-    val waiting = asks.filter { it.status == "open" }.sortedWith(compareBy({ priorityRank(it.priority) }, { it.createdAt }))
+    val asks = live.asks
+    val approvals = live.approvals
+    val ownerTasks = live.ownerTasks
+    val waiting = live.openAsks.sortedWith(compareBy({ priorityRank(it.priority) }, { it.createdAt }))
     val snoozed = asks.filter { it.status == "snoozed" }.sortedBy { it.snoozeUntil }
     val history = asks.filter { it.status in listOf("answered", "received", "done", "cancelled") }
         .sortedByDescending { maxOf(it.answeredAt, it.createdAt) }
-    val waitingTotal = waiting.size + approvals.size + ownerTasks.size
+    val dayAgo = System.currentTimeMillis() - 86_400_000
+    val chatToMe = live.chat.orEmpty().count { it.to == "Власник" && utcMs(it.time) >= dayAgo }
 
     Column(Modifier.fillMaxSize()) {
-        Header("Від мене", "$waitingTotal очікують · ${snoozed.size} відкладено · ${history.size} вирішено") {
-            IconButton(onClick = { load() }) { Icon(Icons.Filled.Refresh, "Оновити", tint = Gold) }
+        Header("Від мене", "${live.waiting} очікують · ${snoozed.size} відкладено · ${history.size} вирішено") {
+            IconButton(onClick = { live.refresh() }) { Icon(Icons.Filled.Refresh, "Оновити", tint = Gold) }
         }
         Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
-            listOf("Очікують" to waitingTotal, "Відкладені" to snoozed.size, "Історія" to history.size).forEach { (f, n) ->
+            listOf("Очікують" to live.waiting, "Відкладені" to snoozed.size, "Історія" to history.size).forEach { (f, n) ->
                 FilterChip(filter == f, { filter = f }, { Text(if (n > 0) "$f · $n" else f) }, Modifier.padding(end = 6.dp))
             }
         }
-        if (loading) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Gold)
-        errors.forEach { ErrorBox(it) }
+        live.error(Live.Part.INBOX)?.let { ErrorBox("Міст: $it") }
+        Trouble(live, live.tasks != null, Live.Part.TASKS, Live.Part.PLANS)
         LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(12.dp, 4.dp, 12.dp, 24.dp)) {
             if (bridge.code.isBlank()) item {
                 InfoCard("Звернення ШІ й підтвердження з'являться тут, коли підключиш міст у вкладці «Доступи».")
             }
             when (filter) {
                 "Очікують" -> {
-                    if (waitingTotal == 0 && !loading) item {
+                    if (live.waiting == 0 && live.tasks != null) item {
                         Text("Від тебе зараз нічого не потрібно 👌", color = Muted, modifier = Modifier.padding(8.dp))
                     }
                     items(approvals, key = { "ap-" + it.optString("id") }) { a ->
@@ -183,7 +149,8 @@ fun InboxScreen(hub: Hub, bridge: Bridge, snack: SnackbarHostState, openChat: ()
                             onSnooze = { label, until -> act(a.id, "Відкладено: ${label.lowercase()}") { bridge.snoozeAsk(a.id, until) } },
                             onCancel = { act(a.id, "Звернення скасовано") { bridge.cancelAsk(a.id) } })
                     }
-                    items(ownerTasks, key = { "task-" + it.id }) { t -> OwnerTaskCard(t) { openedTask = t } }
+                    items(live.plans, key = { "plan-" + it.id }) { p -> PlanCard(p, live, ui, openPanel) }
+                    items(ownerTasks, key = { "task-" + it.id }) { t -> OwnerTaskCard(t) { openTask(t.id) } }
                     if (chatToMe > 0) item {
                         InfoCard("Тобі написали в «Розмові»: $chatToMe за добу. Це обговорення, а не рішення — глянь, коли буде час.",
                             action = "Відкрити розмову", onAction = openChat)
@@ -208,15 +175,19 @@ fun InboxScreen(hub: Hub, bridge: Bridge, snack: SnackbarHostState, openChat: ()
     }
 
     replying?.let { a ->
-        var text by remember(a.id) { mutableStateOf("") }
+        val drafts = Drafts(androidx.compose.ui.platform.LocalContext.current)
+        var text by remember(a.id) { mutableStateOf(drafts["ask.${a.id}"]) }
+        var sending by remember(a.id) { mutableStateOf(false) }
+        var error by remember(a.id) { mutableStateOf<String?>(null) }
         AlertDialog(
             onDismissRequest = { replying = null }, containerColor = Panel,
             title = { Text("Відповідь для ${a.author}") },
             text = {
-                Column {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    error?.let { ErrorBox(it) }
                     Text(a.question, fontSize = 14.sp)
                     OutlinedTextField(
-                        text, { text = it }, label = { Text("Твоя відповідь") }, minLines = 3,
+                        text, { text = it; drafts["ask.${a.id}"] = it }, label = { Text("Твоя відповідь") }, minLines = 3,
                         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
                         modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                     )
@@ -225,22 +196,29 @@ fun InboxScreen(hub: Hub, bridge: Bridge, snack: SnackbarHostState, openChat: ()
                 }
             },
             confirmButton = {
-                Button(enabled = text.isNotBlank(), onClick = {
-                    val t = text.trim(); replying = null
-                    act(a.id, "Відповідь передано ${a.author}") { bridge.answerAsk(a.id, t) }
-                }, colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink)) { Text("Надіслати") }
+                Button(enabled = text.isNotBlank() && !sending, onClick = {
+                    sending = true
+                    ui.scope.launch {
+                        val why = trouble { bridge.answerAsk(a.id, text.trim()) }
+                        sending = false
+                        if (why == null) {
+                            drafts.clear("ask.${a.id}"); replying = null
+                            live.refresh(Live.Part.INBOX); ui.say("Відповідь передано ${a.author}")
+                        } else error = "$why Текст лишився."
+                    }
+                }, colors = goldButton()) { Text(if (sending) "Надсилаю…" else "Надіслати") }
             },
             dismissButton = { TextButton(onClick = { replying = null }) { Text("Скасувати") } },
         )
     }
-    openedTask?.let { t -> TaskDialog(hub, t) { openedTask = null; load() } }
 }
 
+/** Картка з кольоровою смугою: з одного погляду видно, що саме потрібно. */
 @Composable
-private fun CardBox(accent: Color, content: @Composable ColumnScope.() -> Unit) {
+internal fun CardBox(accent: Color, content: @Composable ColumnScope.() -> Unit) {
     Card(
         Modifier.fillMaxWidth().padding(bottom = 10.dp),
-        colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = Panel, contentColor = Bright), shape = RoundedCornerShape(14.dp),
     ) {
         Row(Modifier.height(IntrinsicSize.Min)) {
             Box(Modifier.width(4.dp).fillMaxHeight().background(accent))
@@ -305,21 +283,25 @@ private fun ApprovalCard(a: JSONObject, busy: Boolean, onYes: () -> Unit, onNo: 
     var details by remember { mutableStateOf(false) }
     val args = a.optJSONObject("arguments") ?: JSONObject()
     val target = args.optString("path").ifBlank { args.optString("src") }.ifBlank { args.optString("title") }
+    val phone = a.optString("tool").startsWith("phone_")
     CardBox(Orange) {
-        Text("Потрібне підтвердження · захищена дія", color = Orange, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+        Text(if (phone) "Потрібен дозвіл · екран телефона" else "Потрібне підтвердження · захищена дія", color = Orange, fontWeight = FontWeight.Bold, fontSize = 13.sp)
         Text("${a.optString("agent")} · ${toolLabel(a.optString("tool"))}", fontSize = 12.sp, color = Muted)
         if (target.isNotBlank()) Text(shortDir(target), fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 6.dp))
         if (a.optString("tool") == "write_file" || a.optString("tool") == "write_file_base64")
             Text("Попередня версія збережеться як .bak.", fontSize = 13.sp)
+        // Дія на екрані необоротна: причину й додаток видно одразу, а не за кнопкою «Деталі».
+        if (phone) args.keys().asSequence().filter { it != "title" }.forEach { k ->
+            Text("$k: ${args.optString(k)}", fontSize = 13.sp, color = Muted, modifier = Modifier.padding(top = 4.dp))
+        }
         if (details) Text(approvalArgs(args), fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
-        Text("Виконається тільки після «Дозволити». Якщо міст перезапуститься, запит зникне — ШІ спитає знову.",
+        Text(if (phone) "Запит діє 10 хвилин. Після «Дозволити» відкриється той додаток, і дію виконає міст."
+            else "Виконається тільки після «Дозволити». Якщо міст перезапуститься, запит зникне — ШІ спитає знову.",
             fontSize = 11.sp, color = Muted, modifier = Modifier.padding(top = 4.dp))
         Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-            Button(onClick = onYes, enabled = !busy, colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink)) {
-                Text("✅ Дозволити")
-            }
-            TextButton(onClick = onNo, enabled = !busy) { Text("❌ Відхилити") }
-            TextButton(onClick = { details = !details }) { Text(if (details) "Сховати" else "👁 Деталі") }
+            Button(onClick = onYes, enabled = !busy, colors = goldButton()) { Text("Дозволити") }
+            TextButton(onClick = onNo, enabled = !busy) { Text("Відхилити", color = Danger) }
+            if (!phone) TextButton(onClick = { details = !details }) { Text(if (details) "Сховати" else "Деталі") }
         }
     }
 }
@@ -330,8 +312,8 @@ private fun OwnerTaskCard(t: Task, onOpen: () -> Unit) {
         Text("Потрібне рішення · задача", color = Red, fontWeight = FontWeight.Bold, fontSize = 13.sp)
         Text(listOf(t.executor, t.code, t.project).filter { it.isNotBlank() }.joinToString(" · "), fontSize = 12.sp, color = Muted)
         Text(t.title, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 6.dp))
-        if (t.result.isNotBlank()) Text(t.result, fontSize = 13.sp, maxLines = 4)
-        TextButton(onClick = onOpen) { Text("💬 Відповісти / змінити статус") }
+        journal(t.result).lastOrNull()?.let { Text(it.text, fontSize = 13.sp, color = Muted, maxLines = 5, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) }
+        TextButton(onClick = onOpen) { Text("Прочитати й вирішити") }
     }
 }
 

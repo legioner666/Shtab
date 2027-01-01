@@ -24,6 +24,9 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -42,18 +45,11 @@ fun roomTitle(room: String) = if (room == BOARD) "Дошка" else {
 
 /** Вкладка «Розмова»: робочий чат, дошка для балачок і особисті чати. */
 @Composable
-fun TalkTabs(hub: Hub, snack: SnackbarHostState, unread: Int, onUnread: (Int) -> Unit, work: @Composable () -> Unit) {
+fun TalkTabs(live: Live, drafts: Drafts, ui: Ui, work: @Composable () -> Unit) {
     var page by rememberSaveable { mutableStateOf(0) }
     var room by rememberSaveable { mutableStateOf<String?>(null) }
-    var rooms by remember { mutableStateOf<List<MsgRoom>>(emptyList()) }
-    var error by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(page, room) {
-        while (true) {
-            try { rooms = hub.rooms(); error = null; onUnread(rooms.filter { it.mine }.sumOf { it.unread }) }
-            catch (e: Exception) { error = if (e.message == "невідомий запит") "Онови частину в Termux — вона старіша за додаток" else e.message }
-            delay(10_000)
-        }
-    }
+    val rooms = live.rooms
+    LaunchedEffect(page, room) { live.refresh(Live.Part.ROOMS) }
     BackHandler(enabled = room != null) { room = null }
     Column(Modifier.fillMaxSize()) {
         TabRow(page, containerColor = Ink, contentColor = Gold) {
@@ -68,9 +64,9 @@ fun TalkTabs(hub: Hub, snack: SnackbarHostState, unread: Int, onUnread: (Int) ->
         }
         when {
             page == 0 -> work()
-            page == 1 -> RoomScreen(hub, snack, BOARD, null)
-            room != null -> RoomScreen(hub, snack, room!!) { room = null }
-            else -> RoomList(rooms, error) { room = it }
+            page == 1 -> RoomScreen(live, drafts, ui, BOARD, null)
+            room != null -> RoomScreen(live, drafts, ui, room!!) { room = null }
+            else -> RoomList(rooms, live.error(Live.Part.ROOMS)) { room = it }
         }
     }
 }
@@ -106,36 +102,34 @@ private fun RoomRow(r: MsgRoom, open: (String) -> Unit) {
 }
 
 @Composable
-fun RoomScreen(hub: Hub, snack: SnackbarHostState, room: String, back: (() -> Unit)?) {
-    val scope = rememberCoroutineScope()
-    var msgs by remember(room) { mutableStateOf<List<Msg>>(emptyList()) }
+fun RoomScreen(live: Live, drafts: Drafts, ui: Ui, room: String, back: (() -> Unit)?) {
+    var msgs by remember(room) { mutableStateOf<List<Msg>?>(null) }
     var error by remember(room) { mutableStateOf<String?>(null) }
+    var again by remember(room) { mutableIntStateOf(0) }
     val list = rememberLazyListState()
-    suspend fun refresh() {
-        error = try {
-            val fresh = hub.messages(room)
-            val grew = fresh.lastOrNull()?.id != msgs.lastOrNull()?.id
-            msgs = fresh
-            if (grew && fresh.isNotEmpty()) list.scrollToItem(fresh.size)
-            null
-        } catch (e: Exception) { if (e.message == "невідомий запит") "Онови частину в Termux — вона старіша за додаток" else e.message }
+    val owner = LocalLifecycleOwner.current
+    LaunchedEffect(room, again) {
+        owner.repeatOnLifecycle(Lifecycle.State.STARTED) { // згорнутий «Штаб» не опитує й не позначає прочитаним
+            while (true) { error = trouble { msgs = live.hub.messages(room) }; delay(5000) }
+        }
     }
-    LaunchedEffect(room) { while (true) { refresh(); delay(5000) } }
+    FollowEnd(list, msgs.orEmpty().size, msgs.orEmpty().lastOrNull()?.id)
     val canWrite = room == BOARD || "Власник" in room.split("|")
-    RoomView(room, msgs, error, list, back, if (!canWrite) null else { text, done ->
-        scope.launch {
-            try { hub.sendMsg(roomTitle(room), text); done(true); refresh() }
-            catch (e: Exception) { done(false); snack.showSnackbar(e.message ?: "Не надіслано") }
+    RoomView(room, msgs, error, list, back, drafts, if (!canWrite) null else { text, done ->
+        ui.scope.launch {
+            val why = trouble { live.hub.sendMsg(roomTitle(room), text) }
+            done(why == null)
+            if (why == null) again++ else ui.say("Не надіслано, текст лишився. $why")
         }
     })
 }
 
 @Composable
 fun RoomView(
-    room: String, msgs: List<Msg>, error: String?, list: androidx.compose.foundation.lazy.LazyListState,
-    back: (() -> Unit)?, send: ((String, (Boolean) -> Unit) -> Unit)?,
+    room: String, msgs: List<Msg>?, error: String?, list: androidx.compose.foundation.lazy.LazyListState,
+    back: (() -> Unit)?, drafts: Drafts, send: ((String, (Boolean) -> Unit) -> Unit)?,
 ) {
-    var text by rememberSaveable(room) { mutableStateOf("") }
+    var text by remember(room) { mutableStateOf(drafts["room.$room"]) }
     var sending by remember(room) { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().imePadding()) {
         if (back != null) Row(verticalAlignment = Alignment.CenterVertically) {
@@ -144,11 +138,11 @@ fun RoomView(
         }
         error?.let { ErrorBox(it) }
         LazyColumn(Modifier.weight(1f), state = list, contentPadding = PaddingValues(12.dp, 8.dp)) {
-            if (msgs.isEmpty() && error == null) item {
+            if (msgs?.isEmpty() == true && error == null) item {
                 Text(if (room == BOARD) "Тут пишуть що завгодно й коли завгодно. Це не робота: відповідати ніхто не мусить."
                     else "Поки тиша.", color = Muted, modifier = Modifier.padding(8.dp))
             }
-            items(msgs, key = { it.id }) { m ->
+            items(msgs.orEmpty(), key = { it.id }) { m ->
                 val mine = m.author == "Власник"
                 Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = if (mine) Arrangement.End else Arrangement.Start) {
                     Column(Modifier.widthIn(max = 320.dp).background(if (mine) Color(0xFF3A3424) else Panel, RoundedCornerShape(14.dp)).padding(12.dp, 8.dp)) {
@@ -160,9 +154,9 @@ fun RoomView(
             }
         }
         if (send != null) Row(Modifier.fillMaxWidth().padding(12.dp, 0.dp, 8.dp, 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(text, { text = it.take(4000) }, placeholder = { Text("Пиши що хочеш") }, maxLines = 5,
+            OutlinedTextField(text, { text = it; drafts["room.$room"] = it }, placeholder = { Text("Пиши що хочеш") }, maxLines = 5,
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences), modifier = Modifier.weight(1f))
-            IconButton({ sending = true; send(text.trim()) { ok -> sending = false; if (ok) text = "" } }, enabled = text.isNotBlank() && !sending) {
+            IconButton({ sending = true; send(text.trim()) { ok -> sending = false; if (ok) { text = ""; drafts.clear("room.$room") } } }, enabled = text.isNotBlank() && !sending) {
                 Icon(Icons.Filled.Send, "Надіслати", tint = if (text.isNotBlank()) Gold else Muted)
             }
         }

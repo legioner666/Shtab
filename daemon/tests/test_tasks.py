@@ -2,13 +2,16 @@
 import email.message, json, os, socket, sqlite3, sys, tempfile, unittest, urllib.error
 from unittest import mock
 
-RUN = os.environ.get("AGI_DIR") or tempfile.mkdtemp(prefix="tasktest_")
-os.environ.setdefault("AGI_DIR", RUN)
-os.environ.setdefault("DAEMON_DIR", os.path.join(RUN, "daemon"))
-for d in ("daemon/run", "logs", "memory"):
-    os.makedirs(os.path.join(RUN, d), exist_ok=True)
+if "notion_sync" not in sys.modules:       # ніколи не працюємо в справжній ~/pocket-agi, навіть якщо вона в змінних
+    _run = tempfile.mkdtemp(prefix="tasktest_")
+    os.environ.update(AGI_DIR=_run, DAEMON_DIR=os.path.join(_run, "daemon"))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import notion_sync as ns  # noqa: E402
+
+RUN = ns.AGI
+assert RUN.startswith(tempfile.gettempdir()), RUN
+for d in ("daemon/run", "logs", "memory"):
+    os.makedirs(os.path.join(RUN, d), exist_ok=True)
 
 with open(os.path.join(ns.AGI, "mission_review_v212.py"), "w") as f:      # той самий інтерфейс, що в ядрі на телефоні
     f.write("def fingerprint(r): return 'f'*63 + str(len(r['plan']) % 10)\n"

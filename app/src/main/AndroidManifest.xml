@@ -20,6 +20,9 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Відкритий навмисно: Termux каже «є нове», а додаток сам перевіряє. Даних не приймає. -->
+        <receiver android:name=".PokeReceiver" android:exported="true" />
+        <receiver android:name=".AnswerReceiver" android:exported="false" />
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="app.shtab.files"

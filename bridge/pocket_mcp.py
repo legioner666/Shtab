@@ -88,7 +88,7 @@ PROJECTS = ["Pocket AGI", "ACOS", "Відео", "Ігри", "Lirnyk", "Sonic Con
 PRIORITIES = ["Високий", "Середній", "Низький"]
 AI_STATUSES = ["В роботі", "Потрібен власник", "Готово"]
 
-DENY_DIRS = {".shtab_backups", ".ssh", ".gnupg", ".config", ".termux", ".git", ".secrets", "__pycache__", "node_modules", "Android"}
+DENY_DIRS = {".shtab_backups", "mcp_logs", ".ssh", ".gnupg", ".config", ".termux", ".git", ".secrets", "__pycache__", "node_modules", "Android"}
 DENY_NAMES = {".pocket_mcp_token", ".pocket_mcp_agents.json", ".pocket_mcp_admin", ".pocket_mcp_oauth.json", ".pocket_mcp_oauth.lock", "pocket_mcp_log.md", ".env",
               ".netrc", ".bash_history", ".python_history", "id_rsa", "id_ed25519"}
 DENY_SUFFIX = (".key", ".pem", ".p12", ".keystore", ".jks")
@@ -2613,11 +2613,12 @@ class Admin(Base):
 
 
 # ---------------- CLI ----------------
-def print_agents(conf):
+def print_agents(conf, show_link=True):
     pub = public_url(conf) or "https://<tunnel-host>"
     for n, a in conf["agents"].items():
         ag = Agent(n, a)
-        print(f"\n[{n}] as «{a['author']}»{'' if a['enabled'] else '  (OFF)'}  connector: {pub}/{a['token']}/mcp")
+        link = f"  connector: {pub}/{a['token']}/mcp" if show_link else ""
+        print(f"\n[{n}] as «{a['author']}»{'' if a['enabled'] else '  (OFF)'}{link}")
         print("   read :", ", ".join(map(str, ag.read)) or "-")
         print("   write:", ", ".join(map(str, ag.write)) or "- (read-only)")
         print("   Штаб :", "yes" if a["shtab"] else "no")
@@ -2687,7 +2688,7 @@ def main(argv):
         print("\n".join(lines))
     elif cmd == "serve":
         admin_token()
-        print_agents(conf)
+        print_agents(conf, show_link=False)  # вивід сервера йде в журнал: ключам там не місце
         print(f"\nBridge v{VERSION}. MCP 127.0.0.1:{PORT}, app 127.0.0.1:{ADMIN_PORT}. Log: {LOG}")
         threading.Thread(target=ThreadingHTTPServer(("127.0.0.1", ADMIN_PORT), Admin).serve_forever, daemon=True).start()
         ThreadingHTTPServer(("127.0.0.1", PORT), MCP).serve_forever()
